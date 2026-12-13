@@ -1,0 +1,5 @@
+-keep class de.cleandroid.pro.shizuku.ICleanDroidShellService { *; }
+-keep class de.cleandroid.pro.shizuku.ICleanDroidShellService$* { *; }
+-keep class de.cleandroid.pro.shizuku.CleanDroidShizukuUserService { *; }
+-keep class rikka.shizuku.** { *; }
+-dontwarn rikka.shizuku.**
