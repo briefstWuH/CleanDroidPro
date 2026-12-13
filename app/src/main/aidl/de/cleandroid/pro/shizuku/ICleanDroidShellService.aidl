@@ -10,17 +10,17 @@ interface ICleanDroidShellService {
      * Executes `pm clear --cache-only <packageName>` for user 0 only.
      * Returns exit code and stdout/stderr joined as "EXIT:<code>|<output>".
      */
-    String clearAppCacheOnly(String packageName);
+    String clearAppCacheOnly(String packageName) = 1;
 
     /**
      * Executes `pm trim-caches <targetBytes>` to request Android framework cache trimming.
      */
-    String trimSystemCaches(long targetBytes);
+    String trimSystemCaches(long targetBytes) = 2;
 
     /**
      * Read-only diagnostic probe for Android version, SDK level, and `pm clear --cache-only` support.
      */
-    String runDiagnosticProbe();
+    String runDiagnosticProbe() = 3;
 
     /**
      * Cleanly terminates the bound Shizuku UserService process.
