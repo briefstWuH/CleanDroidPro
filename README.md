@@ -1,4 +1,4 @@
-# CleanDroid Pro — Natives Android-Projekt (Google Pixel 8 Pro / Android 18)
+# CleanDroid Pro — Natives Android-Projekt (Android 14+ (API 34/35) / Google Pixel 8 Pro)
 
 Vollständig offline arbeitende native Android-App zur sicheren Speicherbereinigung ohne Root-Zwang, ohne Werbung, ohne Telemetrie und ohne `INTERNET`-Berechtigung.
 
@@ -11,6 +11,13 @@ Vollständig offline arbeitende native Android-App zur sicheren Speicherbereinig
 - **Strikte Shell-Allowlist** (`ShellCommandValidator`): erlaubt ausschließlich `pm clear --user 0 --cache-only <pkg>` und `pm trim-caches`; blockiert `pm clear` ohne `--cache-only`, Shell-Metazeichen, Systempakete und Arbeitsprofile
 - **Dateischutz** (`FileSafetyGuard`): schützt Systemverzeichnisse, `DCIM`, `Pictures`, `Movies`, `Documents`, `Android/data`, `Android/obb`, Symlinks und unbekannte Dateitypen
 - **Pflicht-Dry-Run** (`CleaningOrchestrator`) mit realer `StatFs`-Vorher/Nachher-Messung
+
+## Funktionen
+
+- **Prüf-Hub** zur manuellen Kontrolle von Duplikaten, großen Dateien und Ordnern, Messenger-Medien sowie lokaler Papierkorb-Quarantäne
+- **Ausschluss-Manager** zur gezielten Ausnahme einzelner Pfade und Apps von Scans und Bereinigungen
+- **Trend-Historie** für lokale Speicherverläufe und App-Wachstumsanalyse
+- **Quick-Settings-Tile & Homescreen-Widget** (`CleanDroidTileService`, `StorageWidgetProvider`) für schnellen Offline-Scan und Speicherübersicht
 
 ## Build & Installation auf dem Google Pixel 8 Pro
 
