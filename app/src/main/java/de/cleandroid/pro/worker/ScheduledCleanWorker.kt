@@ -2,10 +2,7 @@ package de.cleandroid.pro.worker
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.appwidget.AppWidgetManager
-import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.os.Environment
 import androidx.core.app.NotificationCompat
 import androidx.work.Constraints
@@ -30,6 +27,8 @@ import de.cleandroid.pro.domain.safety.QuarantineManager
 import de.cleandroid.pro.domain.scanner.StorageScannerEngine
 import de.cleandroid.pro.shizuku.ShizukuBridge
 import de.cleandroid.pro.util.PermissionHelper
+import de.cleandroid.pro.widget.StorageWidgetProvider
+import de.cleandroid.pro.widget.WidgetSnapshotStore
 import java.util.concurrent.TimeUnit
 
 class ScheduledCleanWorker(
@@ -55,14 +54,14 @@ class ScheduledCleanWorker(
         try {
             QuarantineManager.create(applicationContext, db.quarantineDao()).purgeExpired()
 
-            // Note: includeDuplicates = false & tempFileMinAgeHours = settings.tempFileMinAgeHours
-            // plus scanner.measureAppCaches will be wired in Phase 2.2 after Welle 2A merges.
             val scanResult = scanner.runFullScan(
                 excludedPackages = excludedPackages,
                 excludedPaths = excludedPaths,
                 largeFileThresholdBytes = settings.largeFileThresholdMb * 1024L * 1024L,
                 oldApkDaysThreshold = settings.oldApkDaysThreshold,
                 excludeWorkProfile = settings.excludeWorkProfileByDefault,
+                tempFileMinAgeHours = settings.tempFileMinAgeHours,
+                includeDuplicates = false,
                 onProgress = {}
             )
 
@@ -83,6 +82,9 @@ class ScheduledCleanWorker(
                         val res = shizukuBridge.trimSystemCaches(targetBytes)
                         return res.success to res.output
                     }
+
+                    override fun measureAppCaches(packages: Collection<String>): Map<String, Long> =
+                        scanner.measureAppCaches(packages)
                 },
                 storageMeter = object : StorageMeter {
                     override fun availableBytes(): Long = scanner.measureAvailableDataBytes()
@@ -197,33 +199,20 @@ class ScheduledCleanWorker(
             snapshotDao.insertAppSnapshots(topApps)
         }
 
-        applicationContext
-            .getSharedPreferences(WIDGET_CACHE_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putLong("total_bytes", overview.totalBytes)
-            .putLong("used_bytes", usedBytes)
-            .putLong("available_bytes", availableBytes)
-            .putLong("safe_reclaimable_bytes", safeReclaimableBytes)
-            .putLong("updated_at_millis", snapshotTime)
-            .apply()
-
-        val widgetManager = AppWidgetManager.getInstance(applicationContext) ?: return
-        val widgetProvider = ComponentName(applicationContext.packageName, WIDGET_PROVIDER_CLASS)
-        val appWidgetIds = runCatching { widgetManager.getAppWidgetIds(widgetProvider) }.getOrDefault(IntArray(0))
-        if (appWidgetIds.isNotEmpty()) {
-            val updateIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_UPDATE).apply {
-                component = widgetProvider
-                putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, appWidgetIds)
-            }
-            applicationContext.sendBroadcast(updateIntent)
-        }
+        WidgetSnapshotStore.save(
+            context = applicationContext,
+            totalBytes = overview.totalBytes,
+            usedBytes = usedBytes,
+            availableBytes = availableBytes,
+            safeReclaimableBytes = safeReclaimableBytes,
+            updatedAtMillis = snapshotTime
+        )
+        StorageWidgetProvider.requestUpdate(applicationContext)
     }
 
     companion object {
         private const val UNIQUE_WORK_NAME = "cleandroid_pro_scheduled_clean"
         private const val CHANNEL_ID = "cleandroid_cleaning_reports"
-        private const val WIDGET_CACHE_PREFS = "cleandroid_widget_cache"
-        private const val WIDGET_PROVIDER_CLASS = "de.cleandroid.pro.widget.StorageWidgetProvider"
         private const val TOP_APP_SNAPSHOT_LIMIT = 30
         private const val HOUR_MILLIS = 60L * 60L * 1000L
         private const val DAY_MILLIS = 24L * HOUR_MILLIS
