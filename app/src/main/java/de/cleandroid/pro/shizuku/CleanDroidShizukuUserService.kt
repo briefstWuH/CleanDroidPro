@@ -1,8 +1,10 @@
 package de.cleandroid.pro.shizuku
 
 import android.os.Build
+import de.cleandroid.pro.domain.safety.ExternalAppCacheCleaner
 import de.cleandroid.pro.domain.safety.ShellCommandValidator
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
@@ -77,7 +79,24 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub() {
             }
         }
 
-        return "EXIT:0|SDK=$sdkInt;RELEASE=$release;UID=${android.os.Process.myUid()};CACHE_ONLY_FLAG=$supportsCacheOnly;TRIM_CACHES=$supportsTrimCaches$cacheOnlyNote"
+        val extCacheAccess = runCatching {
+            val dataDir = File("/storage/emulated/0/Android/data")
+            dataDir.exists() && dataDir.isDirectory && dataDir.canRead()
+        }.getOrDefault(false)
+
+        return "EXIT:0|SDK=$sdkInt;RELEASE=$release;UID=${android.os.Process.myUid()};CACHE_ONLY_FLAG=$supportsCacheOnly;TRIM_CACHES=$supportsTrimCaches$cacheOnlyNote;EXT_CACHE_ACCESS=$extCacheAccess"
+    }
+
+    override fun clearExternalAppCache(packageName: String?): String {
+        val res = ExternalAppCacheCleaner.clearExternalAppCache(
+            androidDataRoot = File("/storage/emulated/0/Android/data"),
+            packageName = packageName.orEmpty()
+        )
+        return when {
+            res.detail.startsWith("DENIED:") -> "EXIT:126|${res.detail}"
+            res.success -> "EXIT:0|${res.detail}"
+            else -> "EXIT:1|${res.detail}"
+        }
     }
 
     override fun destroy() {

@@ -19,6 +19,7 @@ enum class ScanCategory(
 
 enum class CleaningMethod {
     SHIZUKU_CACHE_ONLY,
+    SHIZUKU_EXTERNAL_CACHE,
     DIRECT_SAFE_DELETE,
     NATIVE_ANDROID_FALLBACK,
     SKIPPED_PROTECTED,

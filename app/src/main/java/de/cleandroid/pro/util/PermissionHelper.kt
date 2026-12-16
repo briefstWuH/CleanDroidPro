@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.AppOpsManager
 import android.app.usage.UsageStatsManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -55,7 +56,7 @@ object PermissionHelper {
         Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.parse("package:$packageName")
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
 
     /**
      * Native Android Storage Manager fallback dialog.
@@ -63,16 +64,28 @@ object PermissionHelper {
     fun createNativeStorageManagerIntent(): Intent =
         Intent(StorageManager.ACTION_MANAGE_STORAGE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
+    private fun Context.findActivity(): Activity? {
+        var current: Context? = this
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            current = current.baseContext
+        }
+        return null
+    }
+
     fun launchIntentSafely(context: Context, intent: Intent): Boolean {
         return runCatching {
-            val safeIntent = if (context !is Activity &&
-                (intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) == 0
-            ) {
-                Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val activity = context.findActivity()
+            if (activity != null) {
+                activity.startActivity(intent)
             } else {
-                intent
+                val safeIntent = if ((intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) == 0) {
+                    Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                } else {
+                    intent
+                }
+                context.startActivity(safeIntent)
             }
-            context.startActivity(safeIntent)
             true
         }.getOrDefault(false)
     }

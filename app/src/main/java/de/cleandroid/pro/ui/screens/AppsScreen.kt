@@ -31,11 +31,13 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,8 +52,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import de.cleandroid.pro.domain.model.AppStorageInfo
 import de.cleandroid.pro.domain.model.ShizukuConnectionState
+import de.cleandroid.pro.shizuku.ShizukuCapabilities
 import de.cleandroid.pro.ui.CleanDroidFormatters
 import de.cleandroid.pro.ui.theme.AmberReview
 import de.cleandroid.pro.ui.theme.CrimsonBlocked
@@ -89,16 +95,35 @@ private enum class AppFilterOption(val label: String) {
 fun AppsScreen(
     apps: List<AppStorageInfo>,
     shizukuState: ShizukuConnectionState,
+    shizukuCapabilities: ShizukuCapabilities = ShizukuCapabilities(),
     onCleanSelectedApps: (Set<String>) -> Unit,
+    onStartBulkTrimCaches: () -> Unit = {},
+    onRefreshAppCaches: (Collection<String>) -> Unit = {},
     onExcludePackage: (packageName: String, appName: String) -> Unit,
     onRemoveExclusion: (packageName: String) -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var sortOption by rememberSaveable { mutableStateOf(AppSortOption.CACHE) }
     var filterOption by rememberSaveable { mutableStateOf(AppFilterOption.ALL) }
     var selectedPackages by rememberSaveable { mutableStateOf(setOf<String>()) }
+    var lastOpenedNativePkg by rememberSaveable { mutableStateOf<String?>(null) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val returnedPkg = lastOpenedNativePkg
+                if (returnedPkg != null) {
+                    lastOpenedNativePkg = null
+                    onRefreshAppCaches(listOf(returnedPkg))
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val cleanablePackages = remember(apps) {
         apps.filter { it.cacheCleanable }.map { it.packageName }.toSet()
@@ -222,12 +247,11 @@ fun AppsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${filteredAndSortedApps.size} von ${apps.size} Apps" +
-                        if (shizukuState != ShizukuConnectionState.CONNECTED_READY) {
-                            " · Fallback aktiv"
-                        } else {
-                            ""
-                        },
+                    text = "${filteredAndSortedApps.size} von ${apps.size} Apps" + when {
+                        shizukuState != ShizukuConnectionState.CONNECTED_READY -> " · Fallback aktiv"
+                        shizukuCapabilities.probed && !shizukuCapabilities.cacheOnlySupported -> " · Android 15+ Hybrid-Modus"
+                        else -> ""
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = AppsMutedColor
                 )
@@ -251,11 +275,48 @@ fun AppsScreen(
             }
         }
 
+        val showAndroid15HybridBanner = shizukuState == ShizukuConnectionState.CONNECTED_READY &&
+            shizukuCapabilities.probed &&
+            !shizukuCapabilities.cacheOnlySupported
+
         LazyColumn(
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (showAndroid15HybridBanner) {
+                item(key = "android15_uid2000_banner") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(SkyAccent.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+                            .border(1.dp, SkyAccent.copy(alpha = 0.40f), RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Android 15+ (UID 2000): Einzelnes App-Cache-Löschen per Shizuku blockiert",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = SkyAccent,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Externer Cache (/Android/data/…/cache) wird über Shizuku bereinigt; der interne App-Cache öffnet danach die Android App-Info oder wird über 'pm trim-caches' systemweit getrimmt.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFCBD5E1)
+                        )
+                        if (shizukuCapabilities.trimCachesSupported) {
+                            OutlinedButton(
+                                onClick = onStartBulkTrimCaches,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Alle App-Caches automatisch trimmen (pm trim-caches)")
+                            }
+                        }
+                    }
+                }
+            }
+
             if (filteredAndSortedApps.isEmpty()) {
                 item {
                     Text(
@@ -415,11 +476,13 @@ fun AppsScreen(
                             }
                             TextButton(
                                 onClick = {
+                                    lastOpenedNativePkg = app.packageName
                                     val launched = PermissionHelper.launchIntentSafely(
                                         context,
                                         PermissionHelper.createNativeAppDetailsIntent(app.packageName)
                                     )
                                     if (!launched) {
+                                        lastOpenedNativePkg = null
                                         onShowMessage(
                                             "Android-App-Einstellungen für ${app.appName} konnten nicht geöffnet werden."
                                         )

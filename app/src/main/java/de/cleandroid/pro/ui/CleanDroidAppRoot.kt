@@ -94,6 +94,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val shizukuState by viewModel.shizukuState.collectAsStateWithLifecycle()
+    val shizukuCapabilities by viewModel.shizukuCapabilities.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val totalFreedBytes by viewModel.totalFreedBytes.collectAsStateWithLifecycle()
     val totalRuns by viewModel.totalRuns.collectAsStateWithLifecycle()
@@ -112,6 +113,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
     var showReportDialog by rememberSaveable { mutableStateOf(false) }
     var lastShownPlanId by rememberSaveable { mutableStateOf<String?>(null) }
     var launchedMediaTrashKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var autoOpenedFallbackPkg by rememberSaveable { mutableStateOf<String?>(null) }
 
     val navigateToTab: (String) -> Unit = { route ->
         navController.navigate(route) {
@@ -157,10 +159,25 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
         val report = uiState.lastReport
         if (report == null) {
             showReportDialog = false
+            autoOpenedFallbackPkg = null
         } else if (report.planId != lastShownPlanId) {
             lastShownPlanId = report.planId
             showReportDialog = true
         }
+    }
+
+    LaunchedEffect(uiState.pendingAutoLaunchFallbackPackage) {
+        val pkg = uiState.pendingAutoLaunchFallbackPackage ?: return@LaunchedEffect
+        val launched = PermissionHelper.launchIntentSafely(
+            context,
+            PermissionHelper.createNativeAppDetailsIntent(pkg)
+        )
+        if (launched) {
+            autoOpenedFallbackPkg = pkg
+        } else {
+            viewModel.postStatusMessage("Android App-Info für $pkg konnte nicht geöffnet werden.")
+        }
+        viewModel.consumeAutoLaunchFallbackPackage(pkg)
     }
 
     LaunchedEffect(uiState.pendingMediaTrashUris) {
@@ -275,6 +292,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                 DashboardScreen(
                     uiState = uiState,
                     shizukuState = shizukuState,
+                    shizukuCapabilities = shizukuCapabilities,
                     quarantineCount = quarantineItems.size,
                     onStartOneClickDryRun = viewModel::prepareSafeOneClickDryRun,
                     onStartBulkTrimCaches = viewModel::prepareBulkTrimCachesDryRun,
@@ -308,7 +326,10 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                 AppsScreen(
                     apps = uiState.scanResult?.apps.orEmpty(),
                     shizukuState = shizukuState,
+                    shizukuCapabilities = shizukuCapabilities,
                     onCleanSelectedApps = viewModel::prepareSelectiveAppsDryRun,
+                    onStartBulkTrimCaches = viewModel::prepareBulkTrimCachesDryRun,
+                    onRefreshAppCaches = viewModel::refreshAppCaches,
                     onExcludePackage = { pkg, name -> viewModel.addExclusion(pkg, "PACKAGE", name) },
                     onRemoveExclusion = viewModel::removeExclusion,
                     onShowMessage = viewModel::postStatusMessage
@@ -360,6 +381,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
             plan = plan,
             isManualPlan = uiState.pendingDryRunIsManual,
             trashModeEnabled = settings.trashModeEnabled,
+            shizukuCapabilities = shizukuCapabilities,
             onToggleAction = viewModel::toggleDryRunAction,
             onDismiss = viewModel::dismissDryRun,
             onConfirm = viewModel::confirmAndExecuteDryRun
@@ -371,7 +393,19 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
         ExecutionReportDialog(
             report = currentReport,
             apps = uiState.scanResult?.apps.orEmpty(),
-            onDismiss = { showReportDialog = false },
+            shizukuState = shizukuState,
+            shizukuCapabilities = shizukuCapabilities,
+            initialOpenedPackage = autoOpenedFallbackPkg,
+            onRefreshFallbackCaches = viewModel::refreshAppCaches,
+            onTriggerBulkTrimCaches = {
+                showReportDialog = false
+                autoOpenedFallbackPkg = null
+                viewModel.prepareBulkTrimCachesDryRun()
+            },
+            onDismiss = {
+                showReportDialog = false
+                autoOpenedFallbackPkg = null
+            },
             onShowMessage = viewModel::postStatusMessage
         )
     }

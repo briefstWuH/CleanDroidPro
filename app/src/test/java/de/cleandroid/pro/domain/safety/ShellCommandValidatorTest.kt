@@ -109,7 +109,11 @@ class ShellCommandValidatorTest {
         assertTrue(ShellCommandValidator.validateTrimCaches(0L) is ShellCommandValidator.ValidationResult.Denied)
         assertTrue(ShellCommandValidator.validateTrimCaches(-500L) is ShellCommandValidator.ValidationResult.Denied)
         assertTrue(
-            ShellCommandValidator.validateTrimCaches(600L * 1024L * 1024L * 1024L)
+            ShellCommandValidator.validateTrimCaches(1024L * 1024L * 1024L * 1024L)
+                is ShellCommandValidator.ValidationResult.Allowed
+        )
+        assertTrue(
+            ShellCommandValidator.validateTrimCaches(5L * 1024L * 1024L * 1024L * 1024L)
                 is ShellCommandValidator.ValidationResult.Denied
         )
 

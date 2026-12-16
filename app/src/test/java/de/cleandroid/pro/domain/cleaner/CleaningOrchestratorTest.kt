@@ -863,6 +863,109 @@ class CleaningOrchestratorTest {
     }
 
     @Test
+    fun `buildSafeDryRunPlan uses SHIZUKU_TRIM_CACHES when cache-only blocked and trim-caches supported`() {
+        val apps = listOf(
+            AppStorageInfo("com.android.chrome", "Chrome", 10L, 10L, 666_500_000L, false, false, false)
+        )
+        val orchestrator = createOrchestrator(
+            availableSequence = listOf(10_000_000_000L),
+            shizukuState = ShizukuConnectionState.CONNECTED_READY,
+            cacheOnlyKnownBlocked = true,
+            trimCachesSupported = true
+        )
+
+        val plan = orchestrator.buildSafeDryRunPlan(
+            apps = apps,
+            files = emptyList(),
+            excludedPackages = emptySet(),
+            excludedPaths = emptySet(),
+            includeAppCaches = true,
+            trimCachesTargetBytes = 12_666_500_000L,
+            trimCachesEstimatedBytes = 666_500_000L
+        )
+
+        assertTrue(plan.usesShizuku)
+        assertEquals(1, plan.actions.size)
+        val action = plan.actions.single()
+        assertEquals(CleaningMethod.SHIZUKU_TRIM_CACHES, action.method)
+        assertEquals("pm trim-caches 12666500000", action.exactCommand)
+        assertEquals(666_500_000L, action.estimatedBytes)
+        assertEquals(666_500_000L, plan.totalEstimatedBytes)
+    }
+
+    @Test
+    fun `buildSelectiveAppDryRunPlan cleans external cache via Shizuku and schedules native fallback if internal cache remains`() = runTest {
+        val apps = listOf(
+            AppStorageInfo("com.android.chrome", "Chrome", 10L, 10L, 666_500_000L, false, false, false)
+        )
+        var clearedPkg: String? = null
+        val orchestrator = createOrchestrator(
+            availableSequence = listOf(50_000_000_000L, 50_006_000_000L),
+            shizukuState = ShizukuConnectionState.CONNECTED_READY,
+            cacheOnlyKnownBlocked = true,
+            externalCacheSupported = true,
+            onClearExternalAppCache = { pkg ->
+                clearedPkg = pkg
+                true to "EXT_CACHE:files=3;bytes=6000000"
+            },
+            onMeasureCaches = { _ -> mapOf("com.android.chrome" to 660_000_000L) }
+        )
+
+        val plan = orchestrator.buildSelectiveAppDryRunPlan(apps, emptySet())
+        assertTrue(plan.usesShizuku)
+        assertEquals(1, plan.actions.size)
+        assertEquals(CleaningMethod.SHIZUKU_EXTERNAL_CACHE, plan.actions.single().method)
+
+        val report = orchestrator.executeReviewedPlan(
+            plan = plan.copy(dryRunReviewed = true),
+            excludedPackages = emptySet(),
+            excludedPaths = emptySet(),
+            managedProfilePackages = emptySet()
+        )
+        assertEquals("com.android.chrome", clearedPkg)
+        assertEquals(1, report.succeededCount)
+        assertEquals(0, report.failedCount)
+        assertEquals(6_000_000L, report.deletedFilesBytes)
+        assertEquals(listOf("com.android.chrome"), report.fallbackRequiredPackages)
+    }
+
+    @Test
+    fun `executeReviewedPlan passes allCachedPackagesForTrimMeasurement during SHIZUKU_TRIM_CACHES`() = runTest {
+        val measuredBatches = mutableListOf<Collection<String>>()
+        val orchestrator = createOrchestrator(
+            availableSequence = listOf(10_000_000_000L, 10_660_000_000L),
+            shizukuState = ShizukuConnectionState.CONNECTED_READY,
+            onTrimCaches = { true to "Success" },
+            onMeasureCaches = { pkgs ->
+                measuredBatches.add(pkgs.toList())
+                if (measuredBatches.size == 1) {
+                    mapOf("com.android.chrome" to 666_500_000L, "com.example.music" to 120_000_000L)
+                } else {
+                    mapOf("com.android.chrome" to 6_500_000L, "com.example.music" to 120_000_000L)
+                }
+            }
+        )
+
+        val trimPlan = orchestrator.buildBulkTrimCachesDryRunPlan(
+            targetBytes = 12_000_000_000L,
+            estimatedReclaimableBytes = 786_500_000L
+        ).copy(dryRunReviewed = true)
+
+        assertEquals(786_500_000L, trimPlan.totalEstimatedBytes)
+        val report = orchestrator.executeReviewedPlan(
+            plan = trimPlan,
+            excludedPackages = emptySet(),
+            excludedPaths = emptySet(),
+            managedProfilePackages = emptySet(),
+            allCachedPackagesForTrimMeasurement = listOf("com.android.chrome", "com.example.music")
+        )
+
+        assertEquals(1, report.succeededCount)
+        assertEquals(660_000_000L, report.measuredCacheDeltaBytes)
+        assertTrue(measuredBatches.all { it.toSet() == setOf("com.android.chrome", "com.example.music") })
+    }
+
+    @Test
     fun `executeReviewedPlan circuit breaker stops IPC after two failures or single timeout`() = runTest {
         val apps = listOf(
             AppStorageInfo("com.example.one", "One", 10L, 10L, 5_000_000L, false, false, false),
@@ -910,7 +1013,10 @@ class CleaningOrchestratorTest {
         availableSequence: List<Long>,
         shizukuState: ShizukuConnectionState = ShizukuConnectionState.CONNECTED_READY,
         cacheOnlyKnownBlocked: Boolean = false,
+        trimCachesSupported: Boolean = false,
+        externalCacheSupported: Boolean = false,
         onClearAppCache: suspend (String) -> Pair<Boolean, String> = { true to "Success" },
+        onClearExternalAppCache: suspend (String) -> Pair<Boolean, String> = { true to "EXT_CACHE:files=0;bytes=0" },
         onTrimCaches: suspend (Long) -> Pair<Boolean, String> = { false to "Nicht unterstützt" },
         onMeasureCaches: (Collection<String>) -> Map<String, Long> = { emptyMap() },
         quarantineHandler: (suspend (File, String) -> Boolean)? = null
@@ -926,11 +1032,19 @@ class CleaningOrchestratorTest {
         val gateway = object : CacheCleanerGateway {
             override fun currentShizukuState() = shizukuState
             override fun isCacheOnlyKnownBlocked(): Boolean = cacheOnlyKnownBlocked
+            override fun isTrimCachesSupported(): Boolean = trimCachesSupported
+            override fun isExternalCacheSupported(): Boolean = externalCacheSupported
             override suspend fun clearAppCacheOnly(
                 packageName: String,
                 excludedPackages: Set<String>,
                 managedProfilePackages: Set<String>
             ): Pair<Boolean, String> = onClearAppCache(packageName)
+
+            override suspend fun clearExternalAppCache(
+                packageName: String,
+                excludedPackages: Set<String>,
+                managedProfilePackages: Set<String>
+            ): Pair<Boolean, String> = onClearExternalAppCache(packageName)
 
             override suspend fun trimSystemCaches(targetBytes: Long): Pair<Boolean, String> =
                 onTrimCaches(targetBytes)

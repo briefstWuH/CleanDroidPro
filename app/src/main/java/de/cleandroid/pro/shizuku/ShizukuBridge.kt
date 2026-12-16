@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -31,6 +32,14 @@ data class ShizukuExecutionResult(
     val exitCode: Int,
     val output: String,
     val requiresNativeFallback: Boolean
+)
+
+data class ShizukuCapabilities(
+    val probed: Boolean = false,
+    val cacheOnlySupported: Boolean = false,
+    val trimCachesSupported: Boolean = false,
+    val externalCacheSupported: Boolean = false,
+    val uid: Int = -1
 )
 
 /**
@@ -97,7 +106,11 @@ class ShizukuBridge(private val context: Context) {
     private val _connectionState = MutableStateFlow(ShizukuConnectionState.BINDER_NOT_RUNNING)
     val connectionState: StateFlow<ShizukuConnectionState> = _connectionState.asStateFlow()
 
+    private val _capabilities = MutableStateFlow(ShizukuCapabilities())
+    val capabilities: StateFlow<ShizukuCapabilities> = _capabilities.asStateFlow()
+
     private val bindMutex = Mutex()
+    private val probeMutex = Mutex()
     private val connectionLock = Any()
 
     @Volatile
@@ -109,9 +122,6 @@ class ShizukuBridge(private val context: Context) {
     @Volatile
     private var activeUserServiceArgs: Shizuku.UserServiceArgs? = null
 
-    @Volatile
-    private var cachedCacheOnlySupported: Boolean? = null
-
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         refreshConnectionState()
     }
@@ -121,8 +131,8 @@ class ShizukuBridge(private val context: Context) {
             boundService = null
             activeConnection = null
             activeUserServiceArgs = null
-            cachedCacheOnlySupported = null
         }
+        _capabilities.value = ShizukuCapabilities()
         refreshConnectionState()
     }
 
@@ -166,6 +176,9 @@ class ShizukuBridge(private val context: Context) {
             else -> ShizukuConnectionState.CONNECTED_READY
         }
         _connectionState.value = state
+        if (state != ShizukuConnectionState.CONNECTED_READY) {
+            _capabilities.value = ShizukuCapabilities()
+        }
         return state
     }
 
@@ -224,7 +237,39 @@ class ShizukuBridge(private val context: Context) {
             )
         }
 
-        executeOnBoundService { service -> service.clearAppCacheOnly(packageName) }
+        val result = executeOnBoundService { service -> service.clearAppCacheOnly(packageName) }
+        if (!result.success && (
+                result.exitCode == 124 ||
+                    result.output.contains("INTERNAL_DELETE_CACHE_FILES", ignoreCase = true) ||
+                    result.output.contains("SecurityException", ignoreCase = true) ||
+                    result.output.contains("Unknown option", ignoreCase = true)
+                )
+        ) {
+            _capabilities.update { it.copy(probed = true, cacheOnlySupported = false) }
+        }
+        result
+    }
+
+    suspend fun clearExternalAppCache(
+        packageName: String,
+        excludedPackages: Set<String>,
+        managedProfilePackages: Set<String>
+    ): ShizukuExecutionResult = withContext(Dispatchers.IO) {
+        val validation = ShellCommandValidator.validatePackageForCacheClear(
+            packageName = packageName,
+            excludedPackages = excludedPackages,
+            managedProfilePackages = managedProfilePackages
+        )
+        if (validation is ShellCommandValidator.ValidationResult.Denied) {
+            return@withContext ShizukuExecutionResult(
+                success = false,
+                exitCode = 126,
+                output = validation.reason,
+                requiresNativeFallback = false
+            )
+        }
+
+        executeOnBoundService { service -> service.clearExternalAppCache(packageName) }
     }
 
     suspend fun trimSystemCaches(targetBytes: Long): ShizukuExecutionResult = withContext(Dispatchers.IO) {
@@ -241,25 +286,62 @@ class ShizukuBridge(private val context: Context) {
         executeOnBoundService { service -> service.trimSystemCaches(targetBytes) }
     }
 
-    fun isCacheOnlyKnownBlocked(): Boolean = cachedCacheOnlySupported == false
+    fun isCacheOnlyKnownBlocked(): Boolean = _capabilities.value.let { it.probed && !it.cacheOnlySupported }
+
+    fun isTrimCachesSupported(): Boolean = _capabilities.value.let { it.probed && it.trimCachesSupported }
+
+    fun isExternalCacheSupported(): Boolean = _capabilities.value.let { it.probed && it.externalCacheSupported }
+
+    suspend fun ensureCapabilitiesProbed(): ShizukuCapabilities = withContext(Dispatchers.IO) {
+        if (refreshConnectionState() != ShizukuConnectionState.CONNECTED_READY) {
+            return@withContext ShizukuCapabilities()
+        }
+        val current = _capabilities.value
+        if (current.probed) {
+            return@withContext current
+        }
+        probeMutex.withLock {
+            val rechecked = _capabilities.value
+            if (rechecked.probed) {
+                return@withLock rechecked
+            }
+            if (refreshConnectionState() != ShizukuConnectionState.CONNECTED_READY) {
+                return@withLock ShizukuCapabilities()
+            }
+            runDiagnosticProbe()
+            _capabilities.value
+        }
+    }
 
     suspend fun runDiagnosticProbe(): ShizukuExecutionResult = withContext(Dispatchers.IO) {
         val result = executeOnBoundService(unavailableOutput = "Shizuku-Dienst nicht aktiv.") { service ->
             service.runDiagnosticProbe()
         }
         if (result.success) {
-            cachedCacheOnlySupported = when {
-                result.output.contains("CACHE_ONLY_FLAG=false", ignoreCase = true) -> false
-                result.output.contains("CACHE_ONLY_FLAG=true", ignoreCase = true) -> true
-                else -> cachedCacheOnlySupported
-            }
+            val flags = parseProbeKeyValues(result.output)
+            _capabilities.value = ShizukuCapabilities(
+                probed = true,
+                cacheOnlySupported = flags["CACHE_ONLY_FLAG"]?.toBooleanStrictOrNull() ?: false,
+                trimCachesSupported = flags["TRIM_CACHES"]?.toBooleanStrictOrNull() ?: false,
+                externalCacheSupported = flags["EXT_CACHE_ACCESS"]?.toBooleanStrictOrNull() ?: false,
+                uid = flags["UID"]?.toIntOrNull() ?: -1
+            )
         } else if (result.exitCode == 124 ||
             result.output.contains("INTERNAL_DELETE_CACHE_FILES", ignoreCase = true)
         ) {
-            cachedCacheOnlySupported = false
+            _capabilities.update { it.copy(probed = true, cacheOnlySupported = false) }
         }
         result
     }
+
+    private fun parseProbeKeyValues(output: String): Map<String, String> =
+        output.split(';')
+            .mapNotNull { entry ->
+                val sepIdx = entry.indexOf('=')
+                if (sepIdx <= 0) null
+                else entry.substring(0, sepIdx).trim() to entry.substring(sepIdx + 1).trim()
+            }
+            .toMap()
 
     fun unbindService() {
         val args: Shizuku.UserServiceArgs?
@@ -270,7 +352,6 @@ class ShizukuBridge(private val context: Context) {
             boundService = null
             activeConnection = null
             activeUserServiceArgs = null
-            cachedCacheOnlySupported = null
         }
         if (args != null && conn != null) {
             runCatching {

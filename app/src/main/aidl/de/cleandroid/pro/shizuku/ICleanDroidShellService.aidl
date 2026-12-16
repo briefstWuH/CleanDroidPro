@@ -23,6 +23,12 @@ interface ICleanDroidShellService {
     String runDiagnosticProbe() = 3;
 
     /**
+     * Safely cleans /storage/emulated/0/Android/data/<packageName>/{cache,code_cache}
+     * using UID 2000 access without touching /files or following symlinks.
+     */
+    String clearExternalAppCache(String packageName) = 4;
+
+    /**
      * Cleanly terminates the bound Shizuku UserService process.
      */
     void destroy() = 16777114;

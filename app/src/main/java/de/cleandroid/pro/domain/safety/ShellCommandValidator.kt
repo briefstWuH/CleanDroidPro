@@ -11,6 +11,8 @@ package de.cleandroid.pro.domain.safety
  */
 object ShellCommandValidator {
 
+    const val MAX_TRIM_CACHES_BYTES: Long = 4L * 1024L * 1024L * 1024L * 1024L
+
     private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
     private val FORBIDDEN_METACHARS = listOf(";", "|", "&", "$", "`", ">", "<", "(", ")", "\n", "\r", "\\", "\"", "'")
 
@@ -95,7 +97,7 @@ object ShellCommandValidator {
     }
 
     fun validateTrimCaches(targetBytes: Long): ValidationResult {
-        if (targetBytes <= 0L || targetBytes > 512L * 1024L * 1024L * 1024L) {
+        if (targetBytes <= 0L || targetBytes > MAX_TRIM_CACHES_BYTES) {
             return ValidationResult.Denied("Ungültige Zielgröße für pm trim-caches: $targetBytes")
         }
         val argv = listOf("pm", "trim-caches", targetBytes.toString())

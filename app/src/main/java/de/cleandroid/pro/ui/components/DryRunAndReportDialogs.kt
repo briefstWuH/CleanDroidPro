@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +52,7 @@ import de.cleandroid.pro.domain.model.CleaningExecutionReport
 import de.cleandroid.pro.domain.model.CleaningMethod
 import de.cleandroid.pro.domain.model.DryRunPlan
 import de.cleandroid.pro.domain.model.ShizukuConnectionState
+import de.cleandroid.pro.shizuku.ShizukuCapabilities
 import de.cleandroid.pro.ui.CleanDroidFormatters
 import de.cleandroid.pro.ui.theme.AmberReview
 import de.cleandroid.pro.ui.theme.CrimsonBlocked
@@ -68,15 +70,24 @@ fun DryRunReviewDialog(
     plan: DryRunPlan,
     isManualPlan: Boolean,
     trashModeEnabled: Boolean,
+    shizukuCapabilities: ShizukuCapabilities = ShizukuCapabilities(),
     onToggleAction: (String) -> Unit,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
     var showSkipped by remember(plan.planId) { mutableStateOf(false) }
-    val selectedCount = remember(plan.actions) { plan.actions.count { it.selected } }
+    val selectedActions = remember(plan.actions) { plan.actions.filter { it.selected } }
+    val selectedCount = selectedActions.size
     val hasSelectedActions = selectedCount > 0
-    val hasFallbackActions = remember(plan.actions) {
-        plan.actions.any { it.selected && it.method == CleaningMethod.NATIVE_ANDROID_FALLBACK }
+    val hasFallbackActions = remember(selectedActions) {
+        selectedActions.any { it.method == CleaningMethod.NATIVE_ANDROID_FALLBACK }
+    }
+    val hasExternalCacheActions = remember(selectedActions) {
+        selectedActions.any { it.method == CleaningMethod.SHIZUKU_EXTERNAL_CACHE }
+    }
+    val allSelectedAreNativeFallback = remember(selectedActions) {
+        selectedActions.isNotEmpty() &&
+            selectedActions.all { it.method == CleaningMethod.NATIVE_ANDROID_FALLBACK }
     }
 
     AlertDialog(
@@ -112,9 +123,20 @@ fun DryRunReviewDialog(
                     )
                 }
 
-                if (hasFallbackActions) {
+                if (hasExternalCacheActions) {
                     Text(
-                        text = "Hinweis: Ohne aktives Shizuku werden App-Caches im Anschluss über den geführten nativen Android-Dialog angeboten.",
+                        text = "Android 15+ Hybrid: Shizuku leert zuerst den externen App-Cache (/Android/data/…/cache) und öffnet bei Bedarf danach die Android App-Info für den internen Cache.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmberReview
+                    )
+                } else if (hasFallbackActions) {
+                    val android15ShizukuFallback = shizukuCapabilities.probed && !shizukuCapabilities.cacheOnlySupported
+                    Text(
+                        text = if (android15ShizukuFallback) {
+                            "Android 15+ Hinweis: Einzelne interne App-Caches werden über die Android App-Info geleert."
+                        } else {
+                            "Hinweis: Ohne aktives Shizuku werden App-Caches im Anschluss über den geführten nativen Android-Dialog angeboten."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = AmberReview
                     )
@@ -281,6 +303,11 @@ fun DryRunReviewDialog(
             }
         },
         confirmButton = {
+            val confirmLabel = when {
+                allSelectedAreNativeFallback && selectedCount == 1 -> "Android-App-Info öffnen"
+                allSelectedAreNativeFallback -> "Fallback-Assistent starten"
+                else -> "Sicher ausführen"
+            }
             Button(
                 onClick = onConfirm,
                 enabled = hasSelectedActions,
@@ -289,7 +316,7 @@ fun DryRunReviewDialog(
                     contentColor = Color(0xFF052E16)
                 )
             ) {
-                Text("Sicher ausführen")
+                Text(confirmLabel)
             }
         },
         dismissButton = {
@@ -304,17 +331,41 @@ fun DryRunReviewDialog(
 fun ExecutionReportDialog(
     report: CleaningExecutionReport,
     apps: List<AppStorageInfo>,
+    shizukuState: ShizukuConnectionState = ShizukuConnectionState.BINDER_NOT_RUNNING,
+    shizukuCapabilities: ShizukuCapabilities = ShizukuCapabilities(),
+    initialOpenedPackage: String? = null,
+    onRefreshFallbackCaches: (List<String>) -> Unit = {},
+    onTriggerBulkTrimCaches: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val fallbackPackages = remember(report.fallbackRequiredPackages) {
         report.fallbackRequiredPackages.distinct()
     }
     val appsByPackage = remember(apps) { apps.associateBy { it.packageName } }
 
+    DisposableEffect(lifecycleOwner, fallbackPackages) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && fallbackPackages.isNotEmpty()) {
+                onRefreshFallbackCaches(fallbackPackages)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     var fallbackStepIndex by remember(report.planId) { mutableIntStateOf(0) }
     var fallbackWizardCompleted by remember(report.planId) { mutableStateOf(false) }
+    var openedPackages by remember(report.planId) {
+        mutableStateOf(setOfNotNull(initialOpenedPackage))
+    }
+    LaunchedEffect(report.planId, initialOpenedPackage) {
+        if (!initialOpenedPackage.isNullOrBlank()) {
+            openedPackages = openedPackages + initialOpenedPackage
+        }
+    }
     var showLogs by remember(report.planId) { mutableStateOf(false) }
 
     AlertDialog(
@@ -408,6 +459,7 @@ fun ExecutionReportDialog(
                                 val currentPkg = fallbackPackages[currentIndex]
                                 val appInfo = appsByPackage[currentPkg]
                                 val appLabel = appInfo?.appName ?: currentPkg
+                                val hasOpenedCurrent = currentPkg in openedPackages
 
                                 Text(
                                     text = "App ${currentIndex + 1} von ${fallbackPackages.size}",
@@ -426,11 +478,16 @@ fun ExecutionReportDialog(
                                     color = DialogMutedColor,
                                     fontFamily = FontFamily.Monospace
                                 )
-                                if (appInfo != null && appInfo.cacheBytes > 0L) {
+                                Text(
+                                    text = "Im geöffneten Android-Menü auf ‚Speicher und Cache‘ → ‚Cache leeren‘ tippen und dann hierher zurückkehren.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFCBD5E1)
+                                )
+                                if (appInfo != null) {
                                     Text(
                                         text = "Gemessener Cache: ${CleanDroidFormatters.formatBytes(appInfo.cacheBytes)}",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = SkyAccent,
+                                        color = if (appInfo.cacheBytes > 0L) SkyAccent else EmeraldSafe,
                                         fontFamily = FontFamily.Monospace
                                     )
                                 }
@@ -441,56 +498,83 @@ fun ExecutionReportDialog(
                                             context,
                                             PermissionHelper.createNativeAppDetailsIntent(currentPkg)
                                         )
-                                        if (!ok) {
+                                        if (ok) {
+                                            openedPackages = openedPackages + currentPkg
+                                        } else {
                                             onShowMessage(
-                                                "Android-Dialog für $appLabel konnte nicht geöffnet werden."
+                                                "Android-App-Info für $appLabel konnte nicht geöffnet werden."
                                             )
                                         }
                                     },
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = EmeraldSafe,
+                                        contentColor = Color(0xFF052E16)
+                                    )
                                 ) {
-                                    Text("Android-Dialog öffnen")
+                                    Text(
+                                        text = if (hasOpenedCurrent) {
+                                            "Android-App-Info erneut öffnen"
+                                        } else {
+                                            "Android-App-Info öffnen"
+                                        }
+                                    )
+                                }
+
+                                if (shizukuState == ShizukuConnectionState.CONNECTED_READY &&
+                                    shizukuCapabilities.trimCachesSupported &&
+                                    onTriggerBulkTrimCaches != null
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onTriggerBulkTrimCaches,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Stattdessen alle Caches trimmen (pm trim-caches)")
+                                    }
                                 }
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = if (hasOpenedCurrent) Arrangement.Start else Arrangement.End
                                 ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            if (currentIndex < fallbackPackages.lastIndex) {
-                                                fallbackStepIndex = currentIndex + 1
-                                            } else {
-                                                fallbackWizardCompleted = true
-                                            }
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text(
-                                            text = if (currentIndex < fallbackPackages.lastIndex) {
-                                                "Weiter"
-                                            } else {
-                                                "Abschließen"
+                                    if (hasOpenedCurrent) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (currentIndex < fallbackPackages.lastIndex) {
+                                                    fallbackStepIndex = currentIndex + 1
+                                                } else {
+                                                    fallbackWizardCompleted = true
+                                                }
                                             },
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
-                                    }
-                                    TextButton(
-                                        onClick = {
-                                            if (currentIndex < fallbackPackages.lastIndex) {
-                                                fallbackStepIndex = currentIndex + 1
-                                            } else {
-                                                fallbackWizardCompleted = true
-                                            }
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = if (currentIndex < fallbackPackages.lastIndex) {
+                                                    "Weiter"
+                                                } else {
+                                                    "Fertig"
+                                                },
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
                                         }
-                                    ) {
-                                        Text(
-                                            text = "Überspringen",
-                                            color = DialogMutedColor,
-                                            maxLines = 1,
-                                            softWrap = false
-                                        )
+                                    } else {
+                                        TextButton(
+                                            onClick = {
+                                                if (currentIndex < fallbackPackages.lastIndex) {
+                                                    fallbackStepIndex = currentIndex + 1
+                                                } else {
+                                                    fallbackWizardCompleted = true
+                                                }
+                                            }
+                                        ) {
+                                            Text(
+                                                text = "Überspringen",
+                                                color = DialogMutedColor,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -761,6 +845,7 @@ private fun OnboardingPermissionCard(
 
 private fun cleaningMethodLabel(method: CleaningMethod): String = when (method) {
     CleaningMethod.SHIZUKU_CACHE_ONLY -> "Shizuku --cache-only"
+    CleaningMethod.SHIZUKU_EXTERNAL_CACHE -> "Shizuku Ext.-Cache (+ App-Info)"
     CleaningMethod.SHIZUKU_TRIM_CACHES -> "Shizuku pm trim-caches"
     CleaningMethod.DIRECT_SAFE_DELETE -> "Sicheres Entfernen"
     CleaningMethod.MANUAL_SAFE_DELETE -> "Manuelle Prüfung / Papierkorb"

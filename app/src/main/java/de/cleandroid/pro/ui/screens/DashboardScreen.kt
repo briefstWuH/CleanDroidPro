@@ -70,6 +70,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import de.cleandroid.pro.domain.model.ScanCategory
 import de.cleandroid.pro.domain.model.ShizukuConnectionState
+import de.cleandroid.pro.shizuku.ShizukuCapabilities
 import de.cleandroid.pro.ui.CleanDroidFormatters
 import de.cleandroid.pro.ui.theme.AmberReview
 import de.cleandroid.pro.ui.theme.CrimsonBlocked
@@ -91,6 +92,7 @@ enum class DashboardReviewShortcut { DUPLICATES, LARGE_FILES, ORPHANED_EMPTY, ME
 fun DashboardScreen(
     uiState: CleanDroidUiState,
     shizukuState: ShizukuConnectionState,
+    shizukuCapabilities: ShizukuCapabilities = ShizukuCapabilities(),
     quarantineCount: Int,
     onStartOneClickDryRun: () -> Unit,
     onStartBulkTrimCaches: () -> Unit,
@@ -483,7 +485,7 @@ fun DashboardScreen(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "${shizukuLabel(shizukuState)} · Dry-Run vor jeder Löschung aktiv",
+                    text = "${shizukuLabel(shizukuState, shizukuCapabilities)} · Dry-Run vor jeder Löschung aktiv",
                     style = MaterialTheme.typography.bodySmall,
                     color = MutedTextColor
                 )
@@ -512,6 +514,7 @@ fun DashboardScreen(
                 }
 
                 if (shizukuState == ShizukuConnectionState.CONNECTED_READY) {
+                    val totalAppCacheBytes = remember(scan) { scan?.apps?.sumOf { it.cacheBytes } ?: 0L }
                     Spacer(Modifier.height(10.dp))
                     OutlinedButton(
                         onClick = onStartBulkTrimCaches,
@@ -524,7 +527,13 @@ fun DashboardScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.size(8.dp))
-                        Text("System-Cache-Trim (pm trim-caches)")
+                        Text(
+                            text = if (totalAppCacheBytes > 0L) {
+                                "Alle App-Caches trimmen (${CleanDroidFormatters.formatBytes(totalAppCacheBytes)})"
+                            } else {
+                                "System-Cache-Trim (pm trim-caches)"
+                            }
+                        )
                     }
                 }
             }
@@ -778,8 +787,18 @@ private fun ReviewShortcutCard(
     }
 }
 
-private fun shizukuLabel(state: ShizukuConnectionState): String = when (state) {
-    ShizukuConnectionState.CONNECTED_READY -> "Shizuku: Verbunden & bereit"
+private fun shizukuLabel(
+    state: ShizukuConnectionState,
+    capabilities: ShizukuCapabilities = ShizukuCapabilities()
+): String = when (state) {
+    ShizukuConnectionState.CONNECTED_READY -> when {
+        capabilities.probed && !capabilities.cacheOnlySupported && capabilities.trimCachesSupported ->
+            "Shizuku: Verbunden (Android 15+ Modus: pm trim-caches aktiv)"
+        capabilities.probed && !capabilities.cacheOnlySupported ->
+            "Shizuku: Verbunden (Android 15+ Fallback)"
+        else ->
+            "Shizuku: Verbunden & bereit"
+    }
     ShizukuConnectionState.PERMISSION_REQUIRED -> "Shizuku: Berechtigung offen"
     ShizukuConnectionState.BINDER_NOT_RUNNING -> "Shizuku: Dienst inaktiv (Fallback)"
     ShizukuConnectionState.NOT_INSTALLED -> "Shizuku: Nicht installiert (Fallback)"

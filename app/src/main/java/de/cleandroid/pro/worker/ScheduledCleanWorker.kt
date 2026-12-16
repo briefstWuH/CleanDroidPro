@@ -20,6 +20,7 @@ import de.cleandroid.pro.data.local.StorageSnapshotEntity
 import de.cleandroid.pro.domain.cleaner.CacheCleanerGateway
 import de.cleandroid.pro.domain.cleaner.CleaningOrchestrator
 import de.cleandroid.pro.domain.cleaner.StorageMeter
+import de.cleandroid.pro.domain.cleaner.TrimCachesCalculator
 import de.cleandroid.pro.domain.model.CleaningExecutionReport
 import de.cleandroid.pro.domain.model.ScheduleFrequency
 import de.cleandroid.pro.domain.model.ShizukuConnectionState
@@ -67,7 +68,7 @@ class ScheduledCleanWorker(
 
             val shizukuReady = shizukuBridge.refreshConnectionState() == ShizukuConnectionState.CONNECTED_READY
             if (shizukuReady && settings.scheduleCleanAppCaches) {
-                shizukuBridge.runDiagnosticProbe()
+                shizukuBridge.ensureCapabilitiesProbed()
             }
             val orchestrator = CleaningOrchestrator(
                 cacheGateway = object : CacheCleanerGateway {
@@ -91,11 +92,32 @@ class ScheduledCleanWorker(
 
                     override fun isCacheOnlyKnownBlocked(): Boolean =
                         shizukuBridge.isCacheOnlyKnownBlocked()
+
+                    override fun isTrimCachesSupported(): Boolean =
+                        shizukuBridge.isTrimCachesSupported()
+
+                    override fun isExternalCacheSupported(): Boolean =
+                        shizukuBridge.isExternalCacheSupported()
+
+                    override suspend fun clearExternalAppCache(
+                        packageName: String,
+                        excludedPackages: Set<String>,
+                        managedProfilePackages: Set<String>
+                    ): Pair<Boolean, String> {
+                        val res = shizukuBridge.clearExternalAppCache(packageName, excludedPackages, managedProfilePackages)
+                        return res.success to res.output
+                    }
                 },
                 storageMeter = object : StorageMeter {
                     override fun availableBytes(): Long = scanner.measureAvailableDataBytes()
                 },
                 allowedStorageRoot = Environment.getExternalStorageDirectory()
+            )
+
+            val (trimTarget, trimEstimate) = TrimCachesCalculator.compute(
+                availableBytes = scanner.measureAvailableDataBytes(),
+                totalBytes = scanner.measureTotalDataBytes(),
+                allAppCacheBytes = scanResult.apps.sumOf { it.cacheBytes }
             )
 
             // Scheduled background runs ONLY execute pre-approved safe categories (never manual-review items)
@@ -107,19 +129,23 @@ class ScheduledCleanWorker(
                 includeAppCaches = settings.scheduleCleanAppCaches && shizukuReady,
                 includeTempFiles = settings.scheduleCleanTempFiles,
                 includeOldApks = settings.scheduleCleanOldApks,
-                includeIncompleteDownloads = settings.scheduleCleanIncompleteDownloads
+                includeIncompleteDownloads = settings.scheduleCleanIncompleteDownloads,
+                trimCachesTargetBytes = trimTarget,
+                trimCachesEstimatedBytes = trimEstimate
             ).copy(dryRunReviewed = true)
 
             var report: CleaningExecutionReport? = null
             if (dryRunPlan.actions.isNotEmpty()) {
                 val managedPackages = scanResult.apps.filter { it.isWorkProfileOrManaged }.map { it.packageName }.toSet()
+                val cachedPkgs = scanResult.apps.filter { it.cacheBytes > 0L }.map { it.packageName }
                 val executionReport = orchestrator.executeReviewedPlan(
                     plan = dryRunPlan,
                     excludedPackages = excludedPackages,
                     excludedPaths = excludedPaths,
                     managedProfilePackages = managedPackages,
                     oldApkAgeMillis = settings.oldApkDaysThreshold * DAY_MILLIS,
-                    tempFileMinAgeMillis = settings.tempFileMinAgeHours * HOUR_MILLIS
+                    tempFileMinAgeMillis = settings.tempFileMinAgeHours * HOUR_MILLIS,
+                    allCachedPackagesForTrimMeasurement = cachedPkgs
                 )
                 report = executionReport
 

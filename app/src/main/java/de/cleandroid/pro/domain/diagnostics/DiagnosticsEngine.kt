@@ -145,21 +145,27 @@ class DiagnosticsEngine(
         val probeFlags = parseProbeFlags(probe?.output)
         val cacheOnlySupported = probeFlags["CACHE_ONLY_FLAG"]?.toBooleanStrictOrNull()
         val trimCachesSupported = probeFlags["TRIM_CACHES"]?.toBooleanStrictOrNull()
+        val extCacheSupported = probeFlags["EXT_CACHE_ACCESS"]?.toBooleanStrictOrNull() ?: false
 
-        val shizukuCacheOnlyPassed = shizukuState == ShizukuConnectionState.CONNECTED_READY &&
+        val shizukuModesPassed = shizukuState == ShizukuConnectionState.CONNECTED_READY &&
             probe?.success == true &&
-            cacheOnlySupported != false
+            (cacheOnlySupported == true || trimCachesSupported == true)
         checks.add(
             DiagnosticCheck(
                 id = "shizuku_ipc",
-                title = "Shizuku Binder & 'pm clear --cache-only' Kompatibilität",
-                passed = shizukuCacheOnlyPassed,
+                title = "Shizuku Binder & Cache-Modi Kompatibilität",
+                passed = shizukuModesPassed,
                 detail = when (shizukuState) {
                     ShizukuConnectionState.CONNECTED_READY -> {
-                        if (cacheOnlySupported == false) {
-                            "Verbunden, aber '--cache-only' nicht erkannt (${probe?.output ?: "keine Probe-Ausgabe"})."
-                        } else {
-                            "Verbunden: ${probe?.output ?: "Bereit"}"
+                        when {
+                            cacheOnlySupported == false && trimCachesSupported == true ->
+                                "Verbunden – Android 15+ (inkl. Android 17) blockiert '--cache-only' für Shizuku UID 2000; " +
+                                    "'pm trim-caches'${if (extCacheSupported) " + externer App-Cache-Clean" else ""} via Shizuku werden automatisch genutzt. " +
+                                    "Probe: ${probe?.output ?: "keine Probe-Ausgabe"}"
+                            cacheOnlySupported == false ->
+                                "Verbunden, aber '--cache-only' und 'pm trim-caches' nicht verfügbar (${probe?.output ?: "keine Probe-Ausgabe"})."
+                            else ->
+                                "Verbunden: ${probe?.output ?: "Bereit"}"
                         }
                     }
                     ShizukuConnectionState.PERMISSION_REQUIRED -> "Shizuku läuft, Berechtigung ausstehend."
@@ -170,8 +176,10 @@ class DiagnosticsEngine(
                 recommendation = when {
                     shizukuState != ShizukuConnectionState.CONNECTED_READY ->
                         "Shizuku per Wireless Debugging starten oder nativen Bereinigungsdialog verwenden."
-                    !shizukuCacheOnlyPassed ->
-                        "Nativen Bereinigungsdialog als Fallback verwenden, da '--cache-only' in der Probe nicht bestätigt wurde."
+                    cacheOnlySupported == false && trimCachesSupported == true ->
+                        "One-Click nutzt automatisch 'pm trim-caches'; einzelne interne App-Caches öffnen bei Bedarf den Android App-Info-Dialog."
+                    !shizukuModesPassed ->
+                        "Nativen Bereinigungsdialog als Fallback verwenden, da kein Shizuku-Cache-Modus bestätigt wurde."
                     else -> null
                 }
             )
@@ -192,7 +200,7 @@ class DiagnosticsEngine(
                     probe == null || !probe.success ->
                         "Probe fehlgeschlagen: ${probe?.output ?: "Keine Antwort"}."
                     trimCachesSupported == true ->
-                        "Unterstützt – 'pm trim-caches' in Paketmanager-Hilfe erkannt."
+                        "Unterstützt & aktiv – 'pm trim-caches' trimmt interne App-Caches systemweit (Standard-Shizuku-Modus ab Android 15)."
                     else ->
                         "Nicht erkannt – 'pm trim-caches' in Paketmanager-Hilfe nicht gefunden."
                 },

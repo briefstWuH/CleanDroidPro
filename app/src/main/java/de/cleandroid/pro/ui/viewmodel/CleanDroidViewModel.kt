@@ -16,6 +16,7 @@ import de.cleandroid.pro.data.local.StorageSnapshotEntity
 import de.cleandroid.pro.domain.cleaner.CacheCleanerGateway
 import de.cleandroid.pro.domain.cleaner.CleaningOrchestrator
 import de.cleandroid.pro.domain.cleaner.StorageMeter
+import de.cleandroid.pro.domain.cleaner.TrimCachesCalculator
 import de.cleandroid.pro.domain.model.AppGrowthInfo
 import de.cleandroid.pro.domain.model.AppStorageInfo
 import de.cleandroid.pro.domain.model.CleaningExecutionReport
@@ -34,6 +35,7 @@ import de.cleandroid.pro.domain.safety.ShellCommandValidator
 import de.cleandroid.pro.domain.scanner.ScanProgress
 import de.cleandroid.pro.domain.scanner.ScannerAggregationHelper
 import de.cleandroid.pro.shizuku.PermissionRequestOutcome
+import de.cleandroid.pro.shizuku.ShizukuCapabilities
 import de.cleandroid.pro.ui.CleanDroidFormatters
 import de.cleandroid.pro.util.PermissionHelper
 import de.cleandroid.pro.widget.StorageWidgetProvider
@@ -119,7 +121,8 @@ data class CleanDroidUiState(
     val pendingDryRunIsManual: Boolean = false,
     val pendingMediaTrashUris: List<Uri> = emptyList(),
     val pendingMediaTrashPaths: Set<String> = emptySet(),
-    val shizukuRationaleVisible: Boolean = false
+    val shizukuRationaleVisible: Boolean = false,
+    val pendingAutoLaunchFallbackPackage: String? = null
 )
 
 class CleanDroidViewModel(
@@ -140,6 +143,7 @@ class CleanDroidViewModel(
     val uiState: StateFlow<CleanDroidUiState> = _uiState.asStateFlow()
 
     val shizukuState: StateFlow<ShizukuConnectionState> = app.shizukuBridge.connectionState
+    val shizukuCapabilities: StateFlow<ShizukuCapabilities> = app.shizukuBridge.capabilities
 
     val history: StateFlow<List<CleaningHistoryEntity>> = app.database.historyDao()
         .observeAllHistory()
@@ -207,6 +211,19 @@ class CleanDroidViewModel(
                 app.scannerEngine.measureAppCaches(packages)
 
             override fun isCacheOnlyKnownBlocked(): Boolean = app.shizukuBridge.isCacheOnlyKnownBlocked()
+
+            override fun isTrimCachesSupported(): Boolean = app.shizukuBridge.isTrimCachesSupported()
+
+            override fun isExternalCacheSupported(): Boolean = app.shizukuBridge.isExternalCacheSupported()
+
+            override suspend fun clearExternalAppCache(
+                packageName: String,
+                excludedPackages: Set<String>,
+                managedProfilePackages: Set<String>
+            ): Pair<Boolean, String> {
+                val res = app.shizukuBridge.clearExternalAppCache(packageName, excludedPackages, managedProfilePackages)
+                return res.success to res.output
+            }
         },
         storageMeter = object : StorageMeter {
             override fun availableBytes(): Long = app.scannerEngine.measureAvailableDataBytes()
@@ -341,8 +358,18 @@ class CleanDroidViewModel(
         viewModelScope.launch {
             try {
                 val rules = withContext(Dispatchers.IO) {
+                    app.shizukuBridge.ensureCapabilitiesProbed()
                     app.database.exclusionDao().getAllRulesSnapshot()
                 }
+                val (availableBytes, totalBytes) = withContext(Dispatchers.IO) {
+                    app.scannerEngine.measureAvailableDataBytes() to
+                        app.scannerEngine.measureTotalDataBytes()
+                }
+                val (trimTarget, trimEstimate) = TrimCachesCalculator.compute(
+                    availableBytes = availableBytes,
+                    totalBytes = totalBytes,
+                    allAppCacheBytes = scan.apps.sumOf { it.cacheBytes }
+                )
                 val plan = withContext(Dispatchers.Default) {
                     val excludedPkgs = rules.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
                     val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
@@ -351,7 +378,9 @@ class CleanDroidViewModel(
                         files = scan.files,
                         excludedPackages = excludedPkgs,
                         excludedPaths = excludedPaths,
-                        includeAppCaches = true
+                        includeAppCaches = true,
+                        trimCachesTargetBytes = trimTarget,
+                        trimCachesEstimatedBytes = trimEstimate
                     )
                 }
                 pendingTriggerSource = TRIGGER_MANUAL_ONE_CLICK
@@ -377,6 +406,7 @@ class CleanDroidViewModel(
         viewModelScope.launch {
             try {
                 val rules = withContext(Dispatchers.IO) {
+                    app.shizukuBridge.ensureCapabilitiesProbed()
                     app.database.exclusionDao().getAllRulesSnapshot()
                 }
                 val plan = withContext(Dispatchers.Default) {
@@ -409,16 +439,22 @@ class CleanDroidViewModel(
         val scan = _uiState.value.scanResult
         viewModelScope.launch {
             try {
+                val (availableBytes, totalBytes) = withContext(Dispatchers.IO) {
+                    app.shizukuBridge.ensureCapabilitiesProbed()
+                    app.scannerEngine.measureAvailableDataBytes() to
+                        app.scannerEngine.measureTotalDataBytes()
+                }
                 val plan = withContext(Dispatchers.Default) {
-                    val safeCacheBytes = scan?.apps?.let { ScannerAggregationHelper.calculateSafeCacheBytes(it) } ?: 0L
-                    val availableBytes = app.scannerEngine.measureAvailableDataBytes()
-                    val totalBytes = app.scannerEngine.measureTotalDataBytes()
-                    val reclaimBudget = safeCacheBytes.coerceIn(MIN_TRIM_RECLAIM_BUDGET_BYTES, MAX_TRIM_RECLAIM_BUDGET_BYTES)
-                    val maxDesiredFree = (totalBytes - MIN_TRIM_RECLAIM_BUDGET_BYTES).coerceAtLeast(MIN_BULK_TRIM_BYTES)
-                    val targetBytes = (availableBytes + reclaimBudget)
-                        .coerceAtMost(maxDesiredFree)
-                        .coerceAtLeast(MIN_BULK_TRIM_BYTES)
-                    orchestrator.buildBulkTrimCachesDryRunPlan(targetBytes)
+                    val allCacheBytes = scan?.apps?.sumOf { it.cacheBytes } ?: 0L
+                    val (targetBytes, estimatedReclaimBytes) = TrimCachesCalculator.compute(
+                        availableBytes = availableBytes,
+                        totalBytes = totalBytes,
+                        allAppCacheBytes = allCacheBytes
+                    )
+                    orchestrator.buildBulkTrimCachesDryRunPlan(
+                        targetBytes = targetBytes,
+                        estimatedReclaimableBytes = estimatedReclaimBytes
+                    )
                 }
                 pendingTriggerSource = TRIGGER_BULK_TRIM_CACHES
                 _uiState.update {
@@ -486,7 +522,8 @@ class CleanDroidViewModel(
             val updatedUsesShizuku = updatedActions.any {
                 it.selected && (
                     it.method == CleaningMethod.SHIZUKU_CACHE_ONLY ||
-                        it.method == CleaningMethod.SHIZUKU_TRIM_CACHES
+                        it.method == CleaningMethod.SHIZUKU_TRIM_CACHES ||
+                        it.method == CleaningMethod.SHIZUKU_EXTERNAL_CACHE
                     )
             }
             state.copy(
@@ -648,6 +685,10 @@ class CleanDroidViewModel(
                     }
                 }
 
+                val cachedPackageNames = scan?.apps
+                    ?.filter { it.cacheBytes > 0L }
+                    ?.map { it.packageName }
+                    .orEmpty()
                 val report = orchestrator.executeReviewedPlan(
                     plan = plan.copy(dryRunReviewed = true),
                     excludedPackages = excludedPkgs,
@@ -656,6 +697,7 @@ class CleanDroidViewModel(
                     oldApkAgeMillis = oldApkAgeMillis,
                     tempFileMinAgeMillis = tempFileMinAgeMillis,
                     useQuarantineForManual = useQuarantineForManual,
+                    allCachedPackagesForTrimMeasurement = cachedPackageNames,
                     onStepProgress = publishStepProgress
                 )
 
@@ -813,41 +855,104 @@ class CleanDroidViewModel(
         scan: FullScanResult?,
         notificationsEnabled: Boolean
     ) {
-        app.database.historyDao().insert(
-            CleaningHistoryEntity(
-                timestampMillis = report.finishedAtMillis,
-                triggerSource = triggerSource,
-                measuredFreedBytes = report.measuredFreedBytes,
-                estimatedFreedBytes = report.estimatedFreedBytes,
-                itemsCleanedCount = report.succeededCount,
-                shizukuUsed = plan.usesShizuku,
-                dryRunVerified = true,
-                summary = report.summary
-            )
-        )
-
-        if (notificationsEnabled &&
-            report.succeededCount > 0 &&
-            PermissionHelper.hasNotificationPermission(app)
+        val autoLaunchPkg = if (
+            report.fallbackRequiredPackages.size == 1 &&
+            (triggerSource == TRIGGER_SELECTIVE_APP || report.succeededCount == 0)
         ) {
-            ScheduledCleanWorker.postCompletionNotification(app, report.measuredFreedBytes, report.succeededCount)
+            report.fallbackRequiredPackages.first()
+        } else {
+            null
         }
+        val isFallbackHandOffOnly = report.succeededCount == 0 &&
+            report.failedCount == 0 &&
+            report.fallbackRequiredPackages.isNotEmpty()
 
-        if (scan != null) {
-            persistSnapshotsAndRefreshWidget(
-                scanResult = scan,
-                report = report,
-                forceDbSnapshot = true
+        if (!isFallbackHandOffOnly) {
+            app.database.historyDao().insert(
+                CleaningHistoryEntity(
+                    timestampMillis = report.finishedAtMillis,
+                    triggerSource = triggerSource,
+                    measuredFreedBytes = report.measuredFreedBytes,
+                    estimatedFreedBytes = report.estimatedFreedBytes,
+                    itemsCleanedCount = report.succeededCount,
+                    shizukuUsed = plan.usesShizuku,
+                    dryRunVerified = true,
+                    summary = report.summary
+                )
             )
+
+            if (notificationsEnabled &&
+                report.succeededCount > 0 &&
+                PermissionHelper.hasNotificationPermission(app)
+            ) {
+                ScheduledCleanWorker.postCompletionNotification(app, report.measuredFreedBytes, report.succeededCount)
+            }
+
+            if (scan != null) {
+                persistSnapshotsAndRefreshWidget(
+                    scanResult = scan,
+                    report = report,
+                    forceDbSnapshot = true
+                )
+            }
         }
 
         _uiState.update {
             it.copy(
                 lastReport = report,
-                statusMessage = report.summary
+                statusMessage = if (autoLaunchPkg != null) {
+                    "Android App-Info wird geöffnet – tippe dort auf ‚Speicher und Cache‘ → ‚Cache leeren‘."
+                } else {
+                    report.summary
+                },
+                pendingAutoLaunchFallbackPackage = autoLaunchPkg
             )
         }
-        launchFullScan(clearStatusMessage = false, includeDuplicates = false)
+        if (autoLaunchPkg == null) {
+            launchFullScan(clearStatusMessage = false, includeDuplicates = false)
+        }
+    }
+
+    fun consumeAutoLaunchFallbackPackage(packageName: String) {
+        _uiState.update { state ->
+            if (state.pendingAutoLaunchFallbackPackage == packageName) {
+                state.copy(pendingAutoLaunchFallbackPackage = null)
+            } else {
+                state
+            }
+        }
+    }
+
+    fun refreshAppCaches(packages: Collection<String>) {
+        val targets = packages.filter { it.isNotBlank() }.toSet()
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            val (updatedCaches, availableBytes) = withContext(Dispatchers.IO) {
+                app.scannerEngine.measureAppCaches(targets) to
+                    app.scannerEngine.measureAvailableDataBytes()
+            }
+            _uiState.update { state ->
+                val scan = state.scanResult ?: return@update state
+                val updatedApps = scan.apps.map { appInfo ->
+                    val measuredCache = updatedCaches[appInfo.packageName]
+                    if (measuredCache != null) appInfo.copy(cacheBytes = measuredCache) else appInfo
+                }
+                val safeFileBytes = scan.files.filter { it.eligibleForSafeAutoClean }.sumOf { it.sizeBytes }
+                val safeCacheBytes = ScannerAggregationHelper.calculateSafeCacheBytes(updatedApps)
+                val usedBytes = (scan.storageOverview.totalBytes - availableBytes).coerceAtLeast(0L)
+                val updatedOverview = scan.storageOverview.copy(
+                    availableBytes = availableBytes,
+                    usedBytes = usedBytes,
+                    safeReclaimableBytes = safeFileBytes + safeCacheBytes
+                )
+                state.copy(
+                    scanResult = scan.copy(
+                        storageOverview = updatedOverview,
+                        apps = updatedApps
+                    )
+                )
+            }
+        }
     }
 
     fun restoreQuarantineItem(item: QuarantineItemEntity) {
@@ -1292,9 +1397,6 @@ class CleanDroidViewModel(
         const val RECENT_STORAGE_SNAPSHOT_LIMIT = 30
         const val TOP_APP_SNAPSHOT_LIMIT = 30
         const val PROGRESS_THROTTLE_MS = 150L
-        const val MIN_BULK_TRIM_BYTES = 1024L * 1024L * 1024L
-        const val MIN_TRIM_RECLAIM_BUDGET_BYTES = 512L * 1024L * 1024L
-        const val MAX_TRIM_RECLAIM_BUDGET_BYTES = 4L * 1024L * 1024L * 1024L
 
         const val TRIGGER_MANUAL_ONE_CLICK = "MANUAL_ONE_CLICK"
         const val TRIGGER_SELECTIVE_APP = "SELECTIVE_APP"
