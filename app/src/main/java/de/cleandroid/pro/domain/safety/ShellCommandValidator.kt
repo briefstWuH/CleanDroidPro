@@ -28,8 +28,12 @@ object ShellCommandValidator {
         "com.google.android.packageinstaller",
         "com.google.android.permissioncontroller",
         "moe.shizuku.privileged.api",
-        "de.cleandroid.pro"
+        "de.cleandroid.pro",
+        "de.cleandroid.pro.debug"
     )
+
+    fun isProtectedPackage(packageName: String): Boolean =
+        packageName.trim() in PROTECTED_SYSTEM_PACKAGES
 
     sealed class ValidationResult {
         data class Allowed(val argv: List<String>, val canonicalCommand: String) : ValidationResult()
@@ -48,7 +52,7 @@ object ShellCommandValidator {
         if (FORBIDDEN_METACHARS.any { trimmed.contains(it) }) {
             return ValidationResult.Denied("Unzulässige Shell-Zeichen im Paketnamen erkannt.")
         }
-        if (trimmed in PROTECTED_SYSTEM_PACKAGES) {
+        if (isProtectedPackage(trimmed)) {
             return ValidationResult.Denied("Geschütztes Systempaket '$trimmed' darf nicht bereinigt werden.")
         }
         if (trimmed in managedProfilePackages) {

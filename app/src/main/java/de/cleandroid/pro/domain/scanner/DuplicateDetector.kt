@@ -8,18 +8,22 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
 
 /**
- * Two-stage exact duplicate detector:
- * 1. Groups files by exact byte length (ignoring empty files).
- * 2. Computes full streaming SHA-256 digest (64 KB buffer) only for size-collision candidates.
+ * Three-stage exact duplicate detector:
+ * 1. Groups files by exact byte length (>= minSizeBytes).
+ * 2. Computes fast partial hash (first 8 KB + last 8 KB via RandomAccessFile for > 16 KB, full hash for <= 16 KB).
+ * 3. Computes full streaming SHA-256 digest (64 KB buffer) only for partial-hash collision candidates.
  * All detected duplicate groups are strictly marked for manual user review.
  */
 object DuplicateDetector {
 
     private const val BUFFER_SIZE = 64 * 1024
+    private const val PARTIAL_CHUNK_BYTES = 8 * 1024
+    private const val PARTIAL_THRESHOLD_BYTES = 16L * 1024L
 
     suspend fun findDuplicates(
         files: List<File>,
@@ -32,36 +36,61 @@ object DuplicateDetector {
             .groupBy { it.length() }
             .filterValues { it.size > 1 }
 
-        val candidateFiles = candidatesBySize.values.flatten()
-        if (candidateFiles.isEmpty()) return@withContext emptyList()
+        if (candidatesBySize.isEmpty()) return@withContext emptyList()
 
-        val groupsByHash = LinkedHashMap<String, MutableList<ScannedFileItem>>()
+        val total = candidatesBySize.values.sumOf { it.size }
         var processed = 0
-        val total = candidateFiles.size
+        val groupsByFullHash = LinkedHashMap<String, MutableList<ScannedFileItem>>()
 
-        for (file in candidateFiles) {
-            coroutineContext.ensureActive()
-            val hash = runCatching { computeSha256(file) }.getOrNull()
-            processed++
-            onProgress?.invoke(processed, total)
+        for ((fileSize, sizeGroup) in candidatesBySize) {
+            val partialGroups = LinkedHashMap<String, MutableList<File>>()
+            for (file in sizeGroup) {
+                coroutineContext.ensureActive()
+                val partialHash = runCatching { computePartialHash(file) }.getOrNull()
+                if (partialHash != null) {
+                    partialGroups.getOrPut(partialHash) { mutableListOf() }.add(file)
+                } else {
+                    processed++
+                    onProgress?.invoke(processed, total)
+                }
+            }
 
-            if (hash != null) {
-                val item = ScannedFileItem(
-                    path = file.absolutePath,
-                    name = file.name,
-                    sizeBytes = file.length(),
-                    lastModifiedMillis = file.lastModified(),
-                    category = ScanCategory.DUPLICATE_FILE,
-                    reason = "Identischer SHA-256 Hash – manuelle Auswahl vor Löschung erforderlich.",
-                    sha256 = hash,
-                    isProtected = false,
-                    isExcluded = false
-                )
-                groupsByHash.getOrPut(hash) { mutableListOf() }.add(item)
+            for ((partialHash, partialCollisions) in partialGroups) {
+                if (partialCollisions.size <= 1) {
+                    processed += partialCollisions.size
+                    onProgress?.invoke(processed, total)
+                    continue
+                }
+
+                for (file in partialCollisions) {
+                    coroutineContext.ensureActive()
+                    val fullHash = if (fileSize <= PARTIAL_THRESHOLD_BYTES) {
+                        partialHash
+                    } else {
+                        runCatching { computeSha256(file) }.getOrNull()
+                    }
+                    processed++
+                    onProgress?.invoke(processed, total)
+
+                    if (fullHash != null) {
+                        val item = ScannedFileItem(
+                            path = file.absolutePath,
+                            name = file.name,
+                            sizeBytes = file.length(),
+                            lastModifiedMillis = file.lastModified(),
+                            category = ScanCategory.DUPLICATE_FILE,
+                            reason = "Identischer SHA-256 Hash – manuelle Auswahl vor Löschung erforderlich.",
+                            sha256 = fullHash,
+                            isProtected = false,
+                            isExcluded = false
+                        )
+                        groupsByFullHash.getOrPut(fullHash) { mutableListOf() }.add(item)
+                    }
+                }
             }
         }
 
-        groupsByHash.entries
+        groupsByFullHash.entries
             .filter { it.value.size > 1 }
             .map { (hash, items) ->
                 val sorted = items.sortedBy { it.lastModifiedMillis }
@@ -72,6 +101,25 @@ object DuplicateDetector {
                 )
             }
             .sortedByDescending { it.potentialSavingsBytes }
+    }
+
+    fun computePartialHash(file: File): String {
+        val length = file.length()
+        if (length <= PARTIAL_THRESHOLD_BYTES) {
+            return computeSha256(file)
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        val head = ByteArray(PARTIAL_CHUNK_BYTES)
+        val tail = ByteArray(PARTIAL_CHUNK_BYTES)
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(0L)
+            raf.readFully(head)
+            raf.seek(length - PARTIAL_CHUNK_BYTES)
+            raf.readFully(tail)
+        }
+        digest.update(head)
+        digest.update(tail)
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun computeSha256(file: File): String {

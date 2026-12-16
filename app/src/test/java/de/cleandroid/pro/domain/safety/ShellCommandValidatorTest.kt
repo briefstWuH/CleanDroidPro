@@ -1,6 +1,7 @@
 package de.cleandroid.pro.domain.safety
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -63,5 +64,65 @@ class ShellCommandValidatorTest {
             excludedPackages = setOf("org.thoughtcrime.securesms")
         )
         assertTrue(result is ShellCommandValidator.ValidationResult.Denied)
+    }
+
+    @Test
+    fun `protects release and debug CleanDroid packages from cache clearing`() {
+        assertTrue(ShellCommandValidator.isProtectedPackage("de.cleandroid.pro"))
+        assertTrue(ShellCommandValidator.isProtectedPackage("de.cleandroid.pro.debug"))
+        assertTrue(ShellCommandValidator.isProtectedPackage(" com.android.systemui "))
+        assertFalse(ShellCommandValidator.isProtectedPackage("com.spotify.music"))
+        assertFalse(ShellCommandValidator.isProtectedPackage(""))
+
+        assertTrue(
+            ShellCommandValidator.validatePackageForCacheClear("de.cleandroid.pro.debug")
+                is ShellCommandValidator.ValidationResult.Denied
+        )
+        assertTrue(
+            ShellCommandValidator.validateRawCommand("pm clear --cache-only de.cleandroid.pro.debug")
+                is ShellCommandValidator.ValidationResult.Denied
+        )
+        assertTrue(
+            ShellCommandValidator.validateRawCommand("pm clear --user 0 --cache-only de.cleandroid.pro")
+                is ShellCommandValidator.ValidationResult.Denied
+        )
+    }
+
+    @Test
+    fun `validates pm trim-caches bounds and read-only getprop allowlist`() {
+        val validTrim = ShellCommandValidator.validateTrimCaches(1_073_741_824L)
+        assertTrue(validTrim is ShellCommandValidator.ValidationResult.Allowed)
+        assertEquals(
+            listOf("pm", "trim-caches", "1073741824"),
+            (validTrim as ShellCommandValidator.ValidationResult.Allowed).argv
+        )
+
+        assertTrue(
+            ShellCommandValidator.validateRawCommand("pm trim-caches 1048576")
+                is ShellCommandValidator.ValidationResult.Allowed
+        )
+        assertTrue(ShellCommandValidator.validateTrimCaches(0L) is ShellCommandValidator.ValidationResult.Denied)
+        assertTrue(ShellCommandValidator.validateTrimCaches(-500L) is ShellCommandValidator.ValidationResult.Denied)
+        assertTrue(
+            ShellCommandValidator.validateTrimCaches(600L * 1024L * 1024L * 1024L)
+                is ShellCommandValidator.ValidationResult.Denied
+        )
+
+        assertTrue(
+            ShellCommandValidator.validateRawCommand("getprop ro.build.version.release")
+                is ShellCommandValidator.ValidationResult.Allowed
+        )
+        assertTrue(
+            ShellCommandValidator.validateRawCommand("getprop ro.boot.serialno")
+                is ShellCommandValidator.ValidationResult.Denied
+        )
+        assertTrue(
+            ShellCommandValidator.validateRawCommand("pm list packages")
+                is ShellCommandValidator.ValidationResult.Denied
+        )
+        assertTrue(
+            ShellCommandValidator.validatePackageForCacheClear("invalid")
+                is ShellCommandValidator.ValidationResult.Denied
+        )
     }
 }
