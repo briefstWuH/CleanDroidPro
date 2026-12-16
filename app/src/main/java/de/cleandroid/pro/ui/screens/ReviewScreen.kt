@@ -66,7 +66,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -1767,8 +1766,9 @@ private fun FileThumbnail(
     val extension = remember(name) { name.substringAfterLast('.', missingDelimiterValue = "").lowercase(Locale.ROOT) }
     val isMediaPreviewSupported = extension in IMAGE_EXTENSIONS || extension in VIDEO_EXTENSIONS
 
-    val thumbnail by produceState<ImageBitmap?>(initialValue = null, key1 = path, key2 = extension) {
-        value = if (isMediaPreviewSupported) {
+    var thumbnail by remember(path, extension) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(path, extension, isMediaPreviewSupported) {
+        thumbnail = if (isMediaPreviewSupported) {
             loadFileThumbnailBitmap(path, extension)
         } else {
             null
@@ -1952,11 +1952,12 @@ private fun DirectoryContentsDialog(
     folder: ScannedFileItem,
     onDismiss: () -> Unit
 ) {
-    val state by produceState<DirectoryPreviewState>(
-        initialValue = DirectoryPreviewState.Loading,
-        key1 = folder.path
-    ) {
-        value = withContext(Dispatchers.IO) {
+    var state by remember(folder.path) {
+        mutableStateOf<DirectoryPreviewState>(DirectoryPreviewState.Loading)
+    }
+    LaunchedEffect(folder.path) {
+        state = DirectoryPreviewState.Loading
+        state = withContext(Dispatchers.IO) {
             runCatching {
                 val dir = File(folder.path)
                 if (!dir.exists() || !dir.isDirectory) {

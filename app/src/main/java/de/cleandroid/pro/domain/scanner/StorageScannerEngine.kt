@@ -236,6 +236,7 @@ class StorageScannerEngine(private val context: Context) {
             }
 
             val label = runCatching { pm.getApplicationLabel(appInfo).toString() }.getOrDefault(pkg)
+            val isResourceOverlay = appInfo.isResourceOverlay || pkg.contains(".auto_generated_rro")
             results.add(
                 AppStorageInfo(
                     packageName = pkg,
@@ -246,7 +247,7 @@ class StorageScannerEngine(private val context: Context) {
                     isSystemApp = isSystem,
                     isWorkProfileOrManaged = isManaged,
                     isExcluded = pkg in excludedPackages || pkg == context.packageName,
-                    isProtectedSystemPackage = ShellCommandValidator.isProtectedPackage(pkg),
+                    isProtectedSystemPackage = ShellCommandValidator.isProtectedPackage(pkg) || isResourceOverlay,
                     lastUsedMillis = usageMap[pkg]
                 )
             )

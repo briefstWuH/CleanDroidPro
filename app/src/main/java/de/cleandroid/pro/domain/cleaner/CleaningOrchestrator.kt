@@ -77,6 +77,10 @@ class CleaningOrchestrator(
         if (includeAppCaches) {
             for (app in apps) {
                 if (app.cacheBytes <= 0L) continue
+                // Without Shizuku, avoid flooding One-Click with hundreds of system or tiny-cache fallback prompts.
+                if (!shizukuReady && (app.isSystemApp || app.cacheBytes < ONE_CLICK_FALLBACK_MIN_CACHE_BYTES)) {
+                    continue
+                }
                 planAppCacheAction(
                     app = app,
                     excludedPackages = effectiveExcludedPackages,
@@ -127,6 +131,17 @@ class CleaningOrchestrator(
                         method = CleaningMethod.DIRECT_SAFE_DELETE
                     )
                 )
+            }
+        }
+
+        actions.sortBy { action ->
+            when (action.method) {
+                CleaningMethod.DIRECT_SAFE_DELETE -> 0
+                CleaningMethod.SHIZUKU_CACHE_ONLY -> 1
+                CleaningMethod.SHIZUKU_TRIM_CACHES -> 2
+                CleaningMethod.MANUAL_SAFE_DELETE -> 3
+                CleaningMethod.NATIVE_ANDROID_FALLBACK -> 4
+                CleaningMethod.SKIPPED_PROTECTED -> 5
             }
         }
 
@@ -193,6 +208,17 @@ class CleaningOrchestrator(
                 actions = actions,
                 skipped = skipped
             )
+        }
+
+        actions.sortBy { action ->
+            when (action.method) {
+                CleaningMethod.DIRECT_SAFE_DELETE -> 0
+                CleaningMethod.SHIZUKU_CACHE_ONLY -> 1
+                CleaningMethod.SHIZUKU_TRIM_CACHES -> 2
+                CleaningMethod.MANUAL_SAFE_DELETE -> 3
+                CleaningMethod.NATIVE_ANDROID_FALLBACK -> 4
+                CleaningMethod.SKIPPED_PROTECTED -> 5
+            }
         }
 
         val estimated = actions
@@ -754,6 +780,8 @@ class CleaningOrchestrator(
     }
 
     private companion object {
+        const val ONE_CLICK_FALLBACK_MIN_CACHE_BYTES = 1_048_576L
+
         val PROTECTED_SYSTEM_PREFIXES = listOf(
             "/system",
             "/vendor",

@@ -767,6 +767,75 @@ class CleaningOrchestratorTest {
         assertEquals(150_000_000L, trimReport.measuredCacheDeltaBytes)
     }
 
+    @Test
+    fun `buildSafeDryRunPlan filters system and small-cache apps from fallback and sorts direct actions first`() {
+        val tempFile = File(tempFolder.root, "stale.tmp").apply {
+            writeBytes(ByteArray(4096))
+            setLastModified(System.currentTimeMillis() - (48L * HOUR_MILLIS))
+        }
+        val items = listOf(
+            ScannedFileItem(
+                path = tempFile.absolutePath,
+                name = tempFile.name,
+                sizeBytes = tempFile.length(),
+                lastModifiedMillis = tempFile.lastModified(),
+                category = ScanCategory.SAFE_TEMP,
+                reason = "Temp"
+            )
+        )
+        val apps = listOf(
+            AppStorageInfo("com.android.systemcache", "System App", 10L, 10L, 5_000_000L, isSystemApp = true, isWorkProfileOrManaged = false, isExcluded = false),
+            AppStorageInfo("com.example.tiny", "Tiny Cache", 10L, 10L, 512_000L, isSystemApp = false, isWorkProfileOrManaged = false, isExcluded = false),
+            AppStorageInfo("com.example.large", "Large Cache", 10L, 10L, 2_097_152L, isSystemApp = false, isWorkProfileOrManaged = false, isExcluded = false),
+            AppStorageInfo("com.example.boundary", "Exact 1MB", 10L, 10L, 1_048_576L, isSystemApp = false, isWorkProfileOrManaged = false, isExcluded = false)
+        )
+
+        val offlineOrchestrator = createOrchestrator(
+            availableSequence = listOf(100_000_000L),
+            shizukuState = ShizukuConnectionState.BINDER_NOT_RUNNING
+        )
+        val safePlan = offlineOrchestrator.buildSafeDryRunPlan(
+            apps = apps,
+            files = items,
+            excludedPackages = emptySet(),
+            excludedPaths = emptySet(),
+            includeAppCaches = true
+        )
+
+        assertEquals(3, safePlan.actions.size)
+        assertEquals(CleaningMethod.DIRECT_SAFE_DELETE, safePlan.actions[0].method)
+        assertEquals(tempFile.absolutePath, safePlan.actions[0].targetPathOrPackage)
+        assertEquals(CleaningMethod.NATIVE_ANDROID_FALLBACK, safePlan.actions[1].method)
+        assertEquals("com.example.large", safePlan.actions[1].targetPathOrPackage)
+        assertEquals(CleaningMethod.NATIVE_ANDROID_FALLBACK, safePlan.actions[2].method)
+        assertEquals("com.example.boundary", safePlan.actions[2].targetPathOrPackage)
+        assertEquals(4096L, safePlan.totalEstimatedBytes)
+
+        // Selective app cleaning remains available for system & <1MB apps on AppsScreen
+        val selectivePlan = offlineOrchestrator.buildSelectiveAppDryRunPlan(
+            apps = apps,
+            excludedPackages = emptySet()
+        )
+        assertEquals(4, selectivePlan.actions.size)
+        assertTrue(selectivePlan.actions.all { it.method == CleaningMethod.NATIVE_ANDROID_FALLBACK })
+
+        // With Shizuku ready, DIRECT_SAFE_DELETE and SHIZUKU_CACHE_ONLY remain prioritized before any fallback
+        val shizukuOrchestrator = createOrchestrator(
+            availableSequence = listOf(100_000_000L),
+            shizukuState = ShizukuConnectionState.CONNECTED_READY
+        )
+        val shizukuPlan = shizukuOrchestrator.buildSafeDryRunPlan(
+            apps = apps,
+            files = items,
+            excludedPackages = emptySet(),
+            excludedPaths = emptySet(),
+            includeAppCaches = true
+        )
+        assertEquals(5, shizukuPlan.actions.size)
+        assertEquals(CleaningMethod.DIRECT_SAFE_DELETE, shizukuPlan.actions.first().method)
+        assertTrue(shizukuPlan.actions.drop(1).all { it.method == CleaningMethod.SHIZUKU_CACHE_ONLY })
+    }
+
     private fun createOrchestrator(
         availableSequence: List<Long>,
         shizukuState: ShizukuConnectionState = ShizukuConnectionState.CONNECTED_READY,

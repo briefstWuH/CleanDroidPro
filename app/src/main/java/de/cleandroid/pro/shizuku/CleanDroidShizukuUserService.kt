@@ -15,6 +15,8 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub() {
     companion object {
         private const val MAX_OUTPUT_BYTES = 64 * 1024
         private const val DEFAULT_TIMEOUT_SECONDS = 15L
+        private const val CACHE_ONLY_TIMEOUT_SECONDS = 4L
+        private const val PROBE_TIMEOUT_SECONDS = 3L
     }
 
     override fun clearAppCacheOnly(packageName: String?): String {
@@ -24,7 +26,7 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub() {
             return "EXIT:126|DENIED:${validation.reason}"
         }
         val argv = (validation as ShellCommandValidator.ValidationResult.Allowed).argv
-        return executeAllowlistedProcess(argv)
+        return executeAllowlistedProcess(argv, timeoutSeconds = CACHE_ONLY_TIMEOUT_SECONDS)
     }
 
     override fun trimSystemCaches(targetBytes: Long): String {
@@ -54,9 +56,28 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub() {
         }
 
         val combinedHelp = "$cmdHelpBody\n$pmHelpBody"
-        val supportsCacheOnly = combinedHelp.contains("--cache-only", ignoreCase = true)
+        val helpSupportsCacheOnly = combinedHelp.contains("--cache-only", ignoreCase = true)
         val supportsTrimCaches = combinedHelp.contains("trim-caches", ignoreCase = true)
-        return "EXIT:0|SDK=$sdkInt;RELEASE=$release;UID=${android.os.Process.myUid()};CACHE_ONLY_FLAG=$supportsCacheOnly;TRIM_CACHES=$supportsTrimCaches"
+
+        // On Android 15+ (API 35), shell UID 2000 lacks INTERNAL_DELETE_CACHE_FILES and `pm clear --cache-only`
+        // silently hangs or fails; verify via non-destructive probe against a nonexistent package.
+        var supportsCacheOnly = helpSupportsCacheOnly
+        var cacheOnlyNote = ""
+        if (helpSupportsCacheOnly) {
+            val activeProbe = executeAllowlistedProcess(
+                listOf("pm", "clear", "--user", "0", "--cache-only", "de.cleandroid.pro.nonexistent.probe"),
+                timeoutSeconds = PROBE_TIMEOUT_SECONDS
+            )
+            val blockedOnApi35 = activeProbe.startsWith("EXIT:124|") ||
+                activeProbe.contains("SecurityException", ignoreCase = true) ||
+                activeProbe.contains("INTERNAL_DELETE_CACHE_FILES", ignoreCase = true)
+            if (blockedOnApi35) {
+                supportsCacheOnly = false
+                cacheOnlyNote = ";CACHE_ONLY_NOTE=UID_2000_BLOCKED_ON_API35"
+            }
+        }
+
+        return "EXIT:0|SDK=$sdkInt;RELEASE=$release;UID=${android.os.Process.myUid()};CACHE_ONLY_FLAG=$supportsCacheOnly;TRIM_CACHES=$supportsTrimCaches$cacheOnlyNote"
     }
 
     override fun destroy() {

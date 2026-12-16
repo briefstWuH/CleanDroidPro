@@ -275,17 +275,20 @@ class CleanDroidViewModel(
         val scan = _uiState.value.scanResult ?: return
         viewModelScope.launch {
             try {
-                val rules = app.database.exclusionDao().getAllRulesSnapshot()
-                val excludedPkgs = rules.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
-                val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
-
-                val plan = orchestrator.buildSafeDryRunPlan(
-                    apps = scan.apps,
-                    files = scan.files,
-                    excludedPackages = excludedPkgs,
-                    excludedPaths = excludedPaths,
-                    includeAppCaches = true
-                )
+                val rules = withContext(Dispatchers.IO) {
+                    app.database.exclusionDao().getAllRulesSnapshot()
+                }
+                val plan = withContext(Dispatchers.Default) {
+                    val excludedPkgs = rules.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
+                    val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
+                    orchestrator.buildSafeDryRunPlan(
+                        apps = scan.apps,
+                        files = scan.files,
+                        excludedPackages = excludedPkgs,
+                        excludedPaths = excludedPaths,
+                        includeAppCaches = true
+                    )
+                }
                 pendingTriggerSource = TRIGGER_MANUAL_ONE_CLICK
                 _uiState.update {
                     it.copy(
@@ -308,15 +311,18 @@ class CleanDroidViewModel(
         val scan = _uiState.value.scanResult ?: return
         viewModelScope.launch {
             try {
-                val rules = app.database.exclusionDao().getAllRulesSnapshot()
-                val excludedPkgs = rules.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
-                val selectedApps = scan.apps.filter { it.packageName in packages }
-                if (selectedApps.isEmpty()) return@launch
-
-                val plan = orchestrator.buildSelectiveAppDryRunPlan(
-                    apps = selectedApps,
-                    excludedPackages = excludedPkgs
-                )
+                val rules = withContext(Dispatchers.IO) {
+                    app.database.exclusionDao().getAllRulesSnapshot()
+                }
+                val plan = withContext(Dispatchers.Default) {
+                    val excludedPkgs = rules.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
+                    val selectedApps = scan.apps.filter { it.packageName in packages }
+                    if (selectedApps.isEmpty()) return@withContext null
+                    orchestrator.buildSelectiveAppDryRunPlan(
+                        apps = selectedApps,
+                        excludedPackages = excludedPkgs
+                    )
+                } ?: return@launch
                 pendingTriggerSource = TRIGGER_SELECTIVE_APP
                 _uiState.update {
                     it.copy(
@@ -336,15 +342,27 @@ class CleanDroidViewModel(
 
     fun prepareBulkTrimCachesDryRun() {
         val scan = _uiState.value.scanResult
-        val safeCacheBytes = scan?.apps?.let { ScannerAggregationHelper.calculateSafeCacheBytes(it) } ?: 0L
-        val targetBytes = maxOf(MIN_BULK_TRIM_BYTES, safeCacheBytes * 2L)
-        val plan = orchestrator.buildBulkTrimCachesDryRunPlan(targetBytes)
-        pendingTriggerSource = TRIGGER_BULK_TRIM_CACHES
-        _uiState.update {
-            it.copy(
-                pendingDryRunPlan = plan,
-                pendingDryRunIsManual = false
-            )
+        viewModelScope.launch {
+            try {
+                val plan = withContext(Dispatchers.Default) {
+                    val safeCacheBytes = scan?.apps?.let { ScannerAggregationHelper.calculateSafeCacheBytes(it) } ?: 0L
+                    val targetBytes = maxOf(MIN_BULK_TRIM_BYTES, safeCacheBytes * 2L)
+                    orchestrator.buildBulkTrimCachesDryRunPlan(targetBytes)
+                }
+                pendingTriggerSource = TRIGGER_BULK_TRIM_CACHES
+                _uiState.update {
+                    it.copy(
+                        pendingDryRunPlan = plan,
+                        pendingDryRunIsManual = false
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(statusMessage = "Cache-Trim-Vorschau fehlgeschlagen: ${e.message ?: e::class.simpleName}")
+                }
+            }
         }
     }
 
@@ -353,13 +371,17 @@ class CleanDroidViewModel(
         val scan = _uiState.value.scanResult ?: return
         viewModelScope.launch {
             try {
-                val rules = app.database.exclusionDao().getAllRulesSnapshot()
-                val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
-                val plan = orchestrator.buildManualFilesDryRunPlan(
-                    selectedFiles = files,
-                    duplicateGroups = scan.duplicateGroups,
-                    excludedPaths = excludedPaths
-                )
+                val rules = withContext(Dispatchers.IO) {
+                    app.database.exclusionDao().getAllRulesSnapshot()
+                }
+                val plan = withContext(Dispatchers.Default) {
+                    val excludedPaths = rules.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
+                    orchestrator.buildManualFilesDryRunPlan(
+                        selectedFiles = files,
+                        duplicateGroups = scan.duplicateGroups,
+                        excludedPaths = excludedPaths
+                    )
+                }
                 pendingTriggerSource = TRIGGER_MANUAL_REVIEW
                 _uiState.update {
                     it.copy(
@@ -1055,7 +1077,8 @@ class CleanDroidViewModel(
         val updatedApps = currentScan.apps.map { appInfo ->
             appInfo.copy(
                 isExcluded = appInfo.packageName in excludedPackages || appInfo.packageName == app.packageName,
-                isProtectedSystemPackage = ShellCommandValidator.isProtectedPackage(appInfo.packageName)
+                isProtectedSystemPackage = appInfo.isProtectedSystemPackage ||
+                    ShellCommandValidator.isProtectedPackage(appInfo.packageName)
             )
         }
         val updatedFiles = currentScan.files.map { file ->

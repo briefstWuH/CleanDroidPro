@@ -73,8 +73,11 @@ fun DryRunReviewDialog(
     onConfirm: () -> Unit
 ) {
     var showSkipped by remember(plan.planId) { mutableStateOf(false) }
-    val selectedCount = plan.actions.count { it.selected }
+    val selectedCount = remember(plan.actions) { plan.actions.count { it.selected } }
     val hasSelectedActions = selectedCount > 0
+    val hasFallbackActions = remember(plan.actions) {
+        plan.actions.any { it.selected && it.method == CleaningMethod.NATIVE_ANDROID_FALLBACK }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -109,7 +112,7 @@ fun DryRunReviewDialog(
                     )
                 }
 
-                if (plan.actions.any { it.selected && it.method == CleaningMethod.NATIVE_ANDROID_FALLBACK }) {
+                if (hasFallbackActions) {
                     Text(
                         text = "Hinweis: Ohne aktives Shizuku werden App-Caches im Anschluss über den geführten nativen Android-Dialog angeboten.",
                         style = MaterialTheme.typography.bodySmall,
@@ -122,11 +125,11 @@ fun DryRunReviewDialog(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 360.dp),
+                        .heightIn(min = 120.dp, max = 300.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (plan.actions.isEmpty()) {
-                        item {
+                        item(key = "empty_actions") {
                             Text(
                                 text = "Keine bereinigbaren Aktionen in diesem Plan vorhanden.",
                                 style = MaterialTheme.typography.bodySmall,
@@ -134,7 +137,11 @@ fun DryRunReviewDialog(
                             )
                         }
                     } else {
-                        items(plan.actions, key = { it.actionId }) { act ->
+                        items(
+                            items = plan.actions,
+                            key = { it.actionId },
+                            contentType = { "action" }
+                        ) { act ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -208,7 +215,7 @@ fun DryRunReviewDialog(
                     }
 
                     if (plan.skippedItems.isNotEmpty()) {
-                        item {
+                        item(key = "skipped_header") {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -236,7 +243,11 @@ fun DryRunReviewDialog(
                             }
                         }
                         if (showSkipped) {
-                            items(plan.skippedItems, key = { it.actionId }) { skipped ->
+                            items(
+                                items = plan.skippedItems,
+                                key = { it.actionId },
+                                contentType = { "skipped" }
+                            ) { skipped ->
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -456,11 +467,13 @@ fun ExecutionReportDialog(
                                         modifier = Modifier.weight(1f)
                                     ) {
                                         Text(
-                                            if (currentIndex < fallbackPackages.lastIndex) {
-                                                "Nächste App"
+                                            text = if (currentIndex < fallbackPackages.lastIndex) {
+                                                "Weiter"
                                             } else {
                                                 "Abschließen"
-                                            }
+                                            },
+                                            maxLines = 1,
+                                            softWrap = false
                                         )
                                     }
                                     TextButton(
@@ -472,7 +485,12 @@ fun ExecutionReportDialog(
                                             }
                                         }
                                     ) {
-                                        Text("Überspringen", color = DialogMutedColor)
+                                        Text(
+                                            text = "Überspringen",
+                                            color = DialogMutedColor,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
                                     }
                                 }
                             }
@@ -576,8 +594,8 @@ fun OnboardingDialog(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 420.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .heightIn(max = 460.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {
                     Text(
@@ -700,8 +718,8 @@ private fun OnboardingPermissionCard(
             .fillMaxWidth()
             .background(SlateSurfaceHigh, RoundedCornerShape(10.dp))
             .border(1.dp, DialogBorderColor, RoundedCornerShape(10.dp))
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
