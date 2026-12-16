@@ -96,6 +96,7 @@ fun AppsScreen(
     apps: List<AppStorageInfo>,
     shizukuState: ShizukuConnectionState,
     shizukuCapabilities: ShizukuCapabilities = ShizukuCapabilities(),
+    accessibilityActive: Boolean = false,
     onCleanSelectedApps: (Set<String>) -> Unit,
     onStartBulkTrimCaches: () -> Unit = {},
     onRefreshAppCaches: (Collection<String>) -> Unit = {},
@@ -275,43 +276,84 @@ fun AppsScreen(
             }
         }
 
-        val showAndroid15HybridBanner = shizukuState == ShizukuConnectionState.CONNECTED_READY &&
+        val trimSupported = shizukuState == ShizukuConnectionState.CONNECTED_READY &&
             shizukuCapabilities.probed &&
-            !shizukuCapabilities.cacheOnlySupported
+            shizukuCapabilities.trimCachesSupported
 
         LazyColumn(
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (showAndroid15HybridBanner) {
-                item(key = "android15_uid2000_banner") {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(SkyAccent.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
-                            .border(1.dp, SkyAccent.copy(alpha = 0.40f), RoundedCornerShape(12.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+            item(key = "auto_cache_guidance_banner") {
+                val accent = if (accessibilityActive) EmeraldSafe else SkyAccent
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(accent.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+                        .border(1.dp, accent.copy(alpha = 0.40f), RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (accessibilityActive) {
                         Text(
-                            text = "Android 15+ (UID 2000): Einzelnes App-Cache-Löschen per Shizuku blockiert",
+                            text = "Auto-Cache-Assistent aktiv",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = EmeraldSafe,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Ausgewählte Apps werden nach Dry-Run automatisch über ‚Speicher & Cache‘ → ‚Cache leeren‘ bereinigt.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFCBD5E1)
+                        )
+                    } else {
+                        Text(
+                            text = "Android App-Info → automatisch weiter bis ‚Cache leeren‘",
                             style = MaterialTheme.typography.labelLarge,
                             color = SkyAccent,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Externer Cache (/Android/data/…/cache) wird über Shizuku bereinigt; der interne App-Cache öffnet danach die Android App-Info oder wird über 'pm trim-caches' systemweit getrimmt.",
+                            text = "Android öffnet standardmäßig nur die App-Info-Seite. Aktiviere optional den Auto-Cache-Assistenten, damit CleanDroid selbst auf ‚Speicher & Cache‘ → ‚Cache leeren‘ tippt.",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFFCBD5E1)
                         )
-                        if (shizukuCapabilities.trimCachesSupported) {
-                            OutlinedButton(
-                                onClick = onStartBulkTrimCaches,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Alle App-Caches automatisch trimmen (pm trim-caches)")
+                        OutlinedButton(
+                            onClick = {
+                                val launched = PermissionHelper.launchIntentSafely(
+                                    context,
+                                    PermissionHelper.createAccessibilitySettingsIntent()
+                                )
+                                if (!launched) {
+                                    onShowMessage("Bedienungshilfe-Einstellungen konnten nicht geöffnet werden.")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Auto-Cache-Assistent aktivieren (Bedienungshilfe)")
+                        }
+                        TextButton(
+                            onClick = {
+                                val launched = PermissionHelper.launchIntentSafely(
+                                    context,
+                                    PermissionHelper.createNativeAppDetailsIntent(context.packageName)
+                                )
+                                if (!launched) {
+                                    onShowMessage("App-Info für CleanDroid Pro konnte nicht geöffnet werden.")
+                                }
                             }
+                        ) {
+                            Text("Eingeschränkte Einstellungen erlauben (⋮)", color = AmberReview)
+                        }
+                    }
+
+                    if (trimSupported) {
+                        OutlinedButton(
+                            onClick = onStartBulkTrimCaches,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Alle App-Caches automatisch trimmen (pm trim-caches)")
                         }
                     }
                 }

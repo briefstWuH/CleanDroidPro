@@ -6,4 +6,6 @@
     <string name="tile_scan_label">Speicher scannen</string>
     <string name="widget_name">CleanDroid Speicher</string>
     <string name="widget_description">Zeigt freien Speicher und sicher bereinigbares Potenzial offline an</string>
+    <string name="accessibility_service_label">CleanDroid Pro Cache-Assistent</string>
+    <string name="accessibility_service_description">Tippt während einer bestätigten Bereinigung automatisch in den Android-Einstellungen auf ‚Speicher &amp; Cache‘ → ‚Cache leeren‘. 100 % offline, greift nie auf andere Apps oder Benutzerdaten zu.</string>
 </resources>

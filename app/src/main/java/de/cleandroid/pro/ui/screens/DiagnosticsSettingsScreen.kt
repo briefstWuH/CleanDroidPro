@@ -110,6 +110,7 @@ fun DiagnosticsSettingsScreen(
     checks: List<DiagnosticCheck>,
     isRunningDiagnostics: Boolean,
     shizukuState: ShizukuConnectionState,
+    accessibilityActive: Boolean = false,
     settings: CleanDroidSettings,
     exclusions: List<ExclusionRuleEntity>,
     onRequestShizuku: () -> Unit,
@@ -154,6 +155,9 @@ fun DiagnosticsSettingsScreen(
     }
     val hasNotifications = remember(permissionRefreshTick, context) {
         PermissionHelper.hasNotificationPermission(context)
+    }
+    val hasAccessibility = accessibilityActive || remember(permissionRefreshTick, context) {
+        PermissionHelper.isAccessibilityServiceEnabled(context)
     }
 
     var manualPathDialogVisible by remember { mutableStateOf(false) }
@@ -332,6 +336,41 @@ fun DiagnosticsSettingsScreen(
                     buttonEnabled = !shizukuReady,
                     onClick = onRequestShizuku
                 )
+                HorizontalDivider(color = CardBorderColor)
+
+                PermissionRow(
+                    title = "Auto-Cache-Assistent (Bedienungshilfe)",
+                    subtitle = "Tippt bei bestätigten Bereinigungen automatisch ‚Speicher & Cache‘ → ‚Cache leeren‘ (100 % offline, nur com.android.settings).",
+                    granted = hasAccessibility,
+                    buttonLabel = if (hasAccessibility) "Prüfen" else "Aktivieren",
+                    onClick = {
+                        val launched = PermissionHelper.launchIntentSafely(
+                            context,
+                            PermissionHelper.createAccessibilitySettingsIntent()
+                        )
+                        if (!launched) {
+                            onShowMessage("Bedienungshilfe-Einstellungen konnten nicht geöffnet werden.")
+                        }
+                    }
+                )
+                if (!hasAccessibility) {
+                    TextButton(
+                        onClick = {
+                            val launched = PermissionHelper.launchIntentSafely(
+                                context,
+                                PermissionHelper.createNativeAppDetailsIntent(context.packageName)
+                            )
+                            if (!launched) {
+                                onShowMessage("App-Info für CleanDroid Pro konnte nicht geöffnet werden.")
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = "Android 13–17 Sideload-Hinweis: App-Info (⋮) für ‚Eingeschränkte Einstellungen‘ öffnen",
+                            color = AmberReview
+                        )
+                    }
+                }
                 HorizontalDivider(color = CardBorderColor)
 
                 OutlinedButton(

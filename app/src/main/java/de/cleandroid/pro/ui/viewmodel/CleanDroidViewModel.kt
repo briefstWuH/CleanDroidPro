@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import de.cleandroid.pro.CleanDroidApplication
+import de.cleandroid.pro.accessibility.AccessibilityCacheAutomationBus
 import de.cleandroid.pro.data.local.AppSizeSnapshotEntity
 import de.cleandroid.pro.data.local.CleanDroidSettings
 import de.cleandroid.pro.data.local.CleaningHistoryEntity
@@ -44,6 +45,7 @@ import de.cleandroid.pro.worker.ScheduledCleanWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -139,11 +141,22 @@ class CleanDroidViewModel(
         val scanSnapshot: FullScanResult?
     )
 
+    private data class PendingAccessibilityAutomation(
+        val plan: DryRunPlan,
+        val baseReport: CleaningExecutionReport,
+        val triggerSource: String,
+        val beforeAvailableBytes: Long,
+        val beforeCacheByPackage: Map<String, Long>,
+        val scanSnapshot: FullScanResult?,
+        val notificationsEnabled: Boolean
+    )
+
     private val _uiState = MutableStateFlow(CleanDroidUiState())
     val uiState: StateFlow<CleanDroidUiState> = _uiState.asStateFlow()
 
     val shizukuState: StateFlow<ShizukuConnectionState> = app.shizukuBridge.connectionState
     val shizukuCapabilities: StateFlow<ShizukuCapabilities> = app.shizukuBridge.capabilities
+    val accessibilityServiceConnected: StateFlow<Boolean> = AccessibilityCacheAutomationBus.serviceConnected
 
     val history: StateFlow<List<CleaningHistoryEntity>> = app.database.historyDao()
         .observeAllHistory()
@@ -186,6 +199,7 @@ class CleanDroidViewModel(
 
     private var pendingTriggerSource: String = TRIGGER_MANUAL_ONE_CLICK
     private var pendingMediaTrashContinuation: PendingMediaTrashContinuation? = null
+    private var pendingAccessibilityAutomation: PendingAccessibilityAutomation? = null
     private var activeScanJob: Job? = null
     private var activeCleanJob: Job? = null
 
@@ -239,6 +253,11 @@ class CleanDroidViewModel(
         viewModelScope.launch {
             runCatching { app.quarantineManager.purgeExpired() }
         }
+        viewModelScope.launch {
+            AccessibilityCacheAutomationBus.completedResults.collect { result ->
+                onAccessibilityAutomationCompleted(result)
+            }
+        }
         startFullScan()
         runDiagnostics()
     }
@@ -250,12 +269,16 @@ class CleanDroidViewModel(
     fun cancelActiveOperation() {
         val cancelledScan = activeScanJob?.isActive == true
         val cancelledClean = activeCleanJob?.isActive == true
+        val cancelledAuto = pendingAccessibilityAutomation != null ||
+            AccessibilityCacheAutomationBus.activeSession.value != null
         activeScanJob?.cancel()
         activeCleanJob?.cancel()
         activeScanJob = null
         activeCleanJob = null
-        if (cancelledScan || cancelledClean) {
+        if (cancelledScan || cancelledClean || cancelledAuto) {
             pendingMediaTrashContinuation = null
+            pendingAccessibilityAutomation = null
+            AccessibilityCacheAutomationBus.abort(abortedByUser = true)
             _uiState.update {
                 it.copy(
                     isScanning = false,
@@ -264,6 +287,7 @@ class CleanDroidViewModel(
                     cleaningStatusText = "",
                     pendingMediaTrashUris = emptyList(),
                     pendingMediaTrashPaths = emptySet(),
+                    pendingAutoLaunchFallbackPackage = null,
                     statusMessage = "Vorgang abgebrochen."
                 )
             }
@@ -855,6 +879,38 @@ class CleanDroidViewModel(
         scan: FullScanResult?,
         notificationsEnabled: Boolean
     ) {
+        if (report.fallbackRequiredPackages.isNotEmpty() &&
+            AccessibilityCacheAutomationBus.isServiceConnected()
+        ) {
+            val (beforeAvailable, beforeCaches) = withContext(Dispatchers.IO) {
+                app.scannerEngine.measureAvailableDataBytes() to
+                    app.scannerEngine.measureAppCaches(report.fallbackRequiredPackages)
+            }
+            val started = AccessibilityCacheAutomationBus.startQueue(
+                planId = report.planId,
+                packages = report.fallbackRequiredPackages
+            )
+            if (started) {
+                pendingAccessibilityAutomation = PendingAccessibilityAutomation(
+                    plan = plan,
+                    baseReport = report,
+                    triggerSource = triggerSource,
+                    beforeAvailableBytes = beforeAvailable,
+                    beforeCacheByPackage = beforeCaches,
+                    scanSnapshot = scan,
+                    notificationsEnabled = notificationsEnabled
+                )
+                _uiState.update {
+                    it.copy(
+                        lastReport = report,
+                        statusMessage = "Auto-Cache-Assistent leert ${report.fallbackRequiredPackages.size} App(s) automatisch…",
+                        pendingAutoLaunchFallbackPackage = report.fallbackRequiredPackages.first()
+                    )
+                }
+                return
+            }
+        }
+
         val autoLaunchPkg = if (
             report.fallbackRequiredPackages.size == 1 &&
             (triggerSource == TRIGGER_SELECTIVE_APP || report.succeededCount == 0)
@@ -901,7 +957,7 @@ class CleanDroidViewModel(
             it.copy(
                 lastReport = report,
                 statusMessage = if (autoLaunchPkg != null) {
-                    "Android App-Info wird geöffnet – tippe dort auf ‚Speicher und Cache‘ → ‚Cache leeren‘."
+                    "Android App-Info geöffnet – tippe dort auf ‚Speicher & Cache‘ → ‚Cache leeren‘ (oder Auto-Cache-Assistent aktivieren)."
                 } else {
                     report.summary
                 },
@@ -911,6 +967,162 @@ class CleanDroidViewModel(
         if (autoLaunchPkg == null) {
             launchFullScan(clearStatusMessage = false, includeDuplicates = false)
         }
+    }
+
+    fun startAccessibilityCacheQueue(packages: List<String>) {
+        val distinctPkgs = packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (distinctPkgs.isEmpty()) return
+        if (!AccessibilityCacheAutomationBus.isServiceConnected()) {
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Auto-Cache-Assistent ist nicht aktiv – bitte zuerst in der Bedienungshilfe aktivieren."
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            val planId = "auto_${System.currentTimeMillis()}"
+            val scan = _uiState.value.scanResult
+            val currentSettings = app.settingsRepository.currentSettings()
+            val (beforeAvailable, beforeCaches) = withContext(Dispatchers.IO) {
+                app.scannerEngine.measureAvailableDataBytes() to
+                    app.scannerEngine.measureAppCaches(distinctPkgs)
+            }
+            val existingReport = _uiState.value.lastReport
+            val baseReport = existingReport?.copy(planId = planId) ?: CleaningExecutionReport(
+                planId = planId,
+                startedAtMillis = System.currentTimeMillis(),
+                finishedAtMillis = System.currentTimeMillis(),
+                availableBeforeBytes = beforeAvailable,
+                availableAfterBytes = beforeAvailable,
+                measuredFreedBytes = 0L,
+                estimatedFreedBytes = distinctPkgs.sumOf { beforeCaches[it] ?: 0L },
+                succeededCount = 0,
+                failedCount = 0,
+                fallbackRequiredPackages = distinctPkgs,
+                summary = "Auto-Cache-Assistent gestartet…",
+                logs = emptyList()
+            )
+            val placeholderPlan = DryRunPlan(
+                planId = planId,
+                createdAtMillis = System.currentTimeMillis(),
+                actions = emptyList(),
+                skippedItems = emptyList(),
+                totalEstimatedBytes = baseReport.estimatedFreedBytes,
+                usesShizuku = false,
+                dryRunReviewed = true
+            )
+            val started = AccessibilityCacheAutomationBus.startQueue(planId, distinctPkgs)
+            if (!started) {
+                _uiState.update {
+                    it.copy(statusMessage = "Auto-Cache-Assistent konnte nicht gestartet werden.")
+                }
+                return@launch
+            }
+            pendingAccessibilityAutomation = PendingAccessibilityAutomation(
+                plan = placeholderPlan,
+                baseReport = baseReport,
+                triggerSource = TRIGGER_SELECTIVE_APP,
+                beforeAvailableBytes = beforeAvailable,
+                beforeCacheByPackage = beforeCaches,
+                scanSnapshot = scan,
+                notificationsEnabled = currentSettings.notificationsEnabled
+            )
+            _uiState.update {
+                it.copy(
+                    pendingAutoLaunchFallbackPackage = distinctPkgs.first(),
+                    statusMessage = "Auto-Cache-Assistent leert ${distinctPkgs.size} App(s) automatisch…"
+                )
+            }
+        }
+    }
+
+    private suspend fun onAccessibilityAutomationCompleted(
+        result: AccessibilityCacheAutomationBus.AutomationResult
+    ) {
+        val pending = pendingAccessibilityAutomation ?: return
+        if (pending.plan.planId != result.planId) return
+        pendingAccessibilityAutomation = null
+
+        delay(AUTO_CACHE_SETTLE_DELAY_MS)
+        val (afterAvailable, afterCaches) = withContext(Dispatchers.IO) {
+            app.scannerEngine.measureAvailableDataBytes() to
+                app.scannerEngine.measureAppCaches(result.requestedPackages)
+        }
+
+        val cacheDelta = result.requestedPackages.sumOf { pkg ->
+            val before = pending.beforeCacheByPackage[pkg] ?: 0L
+            val after = afterCaches[pkg] ?: before
+            (before - after).coerceAtLeast(0L)
+        }
+        val statFsDelta = (afterAvailable - pending.beforeAvailableBytes).coerceAtLeast(0L)
+        val totalMeasuredFreed = (afterAvailable - pending.baseReport.availableBeforeBytes)
+            .coerceAtLeast(pending.baseReport.measuredFreedBytes + statFsDelta)
+        val totalCacheDelta = pending.baseReport.measuredCacheDeltaBytes + cacheDelta
+
+        val autoLogs = buildList {
+            result.clearedPackages.forEach { add("OK [Auto-Cache-Assistent]: $it") }
+            result.alreadyEmptyPackages.forEach { add("OK [Bereits leer]: $it") }
+            result.failedPackages.forEach { add("FALLBACK [Auto-Cache-Assistent]: $it") }
+        }
+        val totalSucceeded = pending.baseReport.succeededCount +
+            result.clearedPackages.size +
+            result.alreadyEmptyPackages.size
+        val totalFailed = pending.baseReport.failedCount + result.failedPackages.size
+        val headlineBytes = maxOf(totalMeasuredFreed, totalCacheDelta)
+        val abortSuffix = if (result.abortedByUser) " (abgebrochen)" else ""
+
+        val updatedReport = pending.baseReport.copy(
+            finishedAtMillis = System.currentTimeMillis(),
+            availableAfterBytes = afterAvailable,
+            measuredFreedBytes = totalMeasuredFreed,
+            measuredCacheDeltaBytes = totalCacheDelta,
+            succeededCount = totalSucceeded,
+            failedCount = totalFailed,
+            fallbackRequiredPackages = result.failedPackages,
+            summary = "$totalSucceeded bereinigt, $totalFailed offen/Fehler$abortSuffix, Cache/Speicher frei: ${CleanDroidFormatters.formatBytes(headlineBytes)}",
+            logs = pending.baseReport.logs + autoLogs
+        )
+
+        if (totalSucceeded > 0 || !result.abortedByUser) {
+            app.database.historyDao().insert(
+                CleaningHistoryEntity(
+                    timestampMillis = updatedReport.finishedAtMillis,
+                    triggerSource = pending.triggerSource,
+                    measuredFreedBytes = updatedReport.measuredFreedBytes,
+                    estimatedFreedBytes = updatedReport.estimatedFreedBytes,
+                    itemsCleanedCount = updatedReport.succeededCount,
+                    shizukuUsed = pending.plan.usesShizuku,
+                    dryRunVerified = true,
+                    summary = updatedReport.summary
+                )
+            )
+            if (pending.notificationsEnabled &&
+                updatedReport.succeededCount > 0 &&
+                PermissionHelper.hasNotificationPermission(app)
+            ) {
+                ScheduledCleanWorker.postCompletionNotification(
+                    app,
+                    maxOf(updatedReport.measuredFreedBytes, updatedReport.measuredCacheDeltaBytes),
+                    updatedReport.succeededCount
+                )
+            }
+            pending.scanSnapshot?.let { snap ->
+                persistSnapshotsAndRefreshWidget(
+                    scanResult = snap,
+                    report = updatedReport,
+                    forceDbSnapshot = true
+                )
+            }
+        }
+
+        _uiState.update {
+            it.copy(
+                lastReport = updatedReport,
+                statusMessage = updatedReport.summary
+            )
+        }
+        refreshAppCaches(result.requestedPackages)
     }
 
     fun consumeAutoLaunchFallbackPackage(packageName: String) {
@@ -1397,6 +1609,7 @@ class CleanDroidViewModel(
         const val RECENT_STORAGE_SNAPSHOT_LIMIT = 30
         const val TOP_APP_SNAPSHOT_LIMIT = 30
         const val PROGRESS_THROTTLE_MS = 150L
+        const val AUTO_CACHE_SETTLE_DELAY_MS = 300L
 
         const val TRIGGER_MANUAL_ONE_CLICK = "MANUAL_ONE_CLICK"
         const val TRIGGER_SELECTIVE_APP = "SELECTIVE_APP"

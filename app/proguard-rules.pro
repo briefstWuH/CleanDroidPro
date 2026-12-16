@@ -1,3 +1,4 @@
+-keep class de.cleandroid.pro.accessibility.CleanDroidCacheAccessibilityService { *; }
 -keep class de.cleandroid.pro.shizuku.ICleanDroidShellService { *; }
 -keep class de.cleandroid.pro.shizuku.ICleanDroidShellService$* { *; }
 -keep class de.cleandroid.pro.shizuku.CleanDroidShizukuUserService { *; }

@@ -71,6 +71,7 @@ fun DryRunReviewDialog(
     isManualPlan: Boolean,
     trashModeEnabled: Boolean,
     shizukuCapabilities: ShizukuCapabilities = ShizukuCapabilities(),
+    accessibilityActive: Boolean = false,
     onToggleAction: (String) -> Unit,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
@@ -85,6 +86,7 @@ fun DryRunReviewDialog(
     val hasExternalCacheActions = remember(selectedActions) {
         selectedActions.any { it.method == CleaningMethod.SHIZUKU_EXTERNAL_CACHE }
     }
+    val hasAutoAssistedActions = accessibilityActive && (hasFallbackActions || hasExternalCacheActions)
     val allSelectedAreNativeFallback = remember(selectedActions) {
         selectedActions.isNotEmpty() &&
             selectedActions.all { it.method == CleaningMethod.NATIVE_ANDROID_FALLBACK }
@@ -123,7 +125,13 @@ fun DryRunReviewDialog(
                     )
                 }
 
-                if (hasExternalCacheActions) {
+                if (hasAutoAssistedActions) {
+                    Text(
+                        text = "Auto-Cache-Assistent aktiv: CleanDroid öffnet automatisch ‚Speicher & Cache‘ → ‚Cache leeren‘ für jede gewählte App und kehrt zurück.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = EmeraldSafe
+                    )
+                } else if (hasExternalCacheActions) {
                     Text(
                         text = "Android 15+ Hybrid: Shizuku leert zuerst den externen App-Cache (/Android/data/…/cache) und öffnet bei Bedarf danach die Android App-Info für den internen Cache.",
                         style = MaterialTheme.typography.bodySmall,
@@ -304,6 +312,7 @@ fun DryRunReviewDialog(
         },
         confirmButton = {
             val confirmLabel = when {
+                hasAutoAssistedActions -> "Automatisch leeren"
                 allSelectedAreNativeFallback && selectedCount == 1 -> "Android-App-Info öffnen"
                 allSelectedAreNativeFallback -> "Fallback-Assistent starten"
                 else -> "Sicher ausführen"
@@ -333,9 +342,11 @@ fun ExecutionReportDialog(
     apps: List<AppStorageInfo>,
     shizukuState: ShizukuConnectionState = ShizukuConnectionState.BINDER_NOT_RUNNING,
     shizukuCapabilities: ShizukuCapabilities = ShizukuCapabilities(),
+    accessibilityActive: Boolean = false,
     initialOpenedPackage: String? = null,
     onRefreshFallbackCaches: (List<String>) -> Unit = {},
     onTriggerBulkTrimCaches: (() -> Unit)? = null,
+    onStartAccessibilityAutoClean: ((List<String>) -> Unit)? = null,
     onDismiss: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
@@ -519,6 +530,50 @@ fun ExecutionReportDialog(
                                             "Android-App-Info öffnen"
                                         }
                                     )
+                                }
+
+                                if (accessibilityActive && onStartAccessibilityAutoClean != null) {
+                                    Button(
+                                        onClick = { onStartAccessibilityAutoClean(fallbackPackages) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = SkyAccent,
+                                            contentColor = Color(0xFF082F49)
+                                        )
+                                    ) {
+                                        Text("Alle ${fallbackPackages.size} App(s) automatisch leeren")
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val launched = PermissionHelper.launchIntentSafely(
+                                                context,
+                                                PermissionHelper.createAccessibilitySettingsIntent()
+                                            )
+                                            if (!launched) {
+                                                onShowMessage("Bedienungshilfe-Einstellungen konnten nicht geöffnet werden.")
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Auto-Cache-Assistent aktivieren (Bedienungshilfe)")
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            val launched = PermissionHelper.launchIntentSafely(
+                                                context,
+                                                PermissionHelper.createNativeAppDetailsIntent(context.packageName)
+                                            )
+                                            if (!launched) {
+                                                onShowMessage("App-Info für CleanDroid Pro konnte nicht geöffnet werden.")
+                                            }
+                                        }
+                                    ) {
+                                        Text(
+                                            text = "Falls blockiert: Eingeschränkte Einstellungen (⋮)",
+                                            color = AmberReview
+                                        )
+                                    }
                                 }
 
                                 if (shizukuState == ShizukuConnectionState.CONNECTED_READY &&

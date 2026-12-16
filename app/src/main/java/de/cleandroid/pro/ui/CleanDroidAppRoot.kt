@@ -95,6 +95,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val shizukuState by viewModel.shizukuState.collectAsStateWithLifecycle()
     val shizukuCapabilities by viewModel.shizukuCapabilities.collectAsStateWithLifecycle()
+    val accessibilityActive by viewModel.accessibilityServiceConnected.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val totalFreedBytes by viewModel.totalFreedBytes.collectAsStateWithLifecycle()
     val totalRuns by viewModel.totalRuns.collectAsStateWithLifecycle()
@@ -327,6 +328,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     apps = uiState.scanResult?.apps.orEmpty(),
                     shizukuState = shizukuState,
                     shizukuCapabilities = shizukuCapabilities,
+                    accessibilityActive = accessibilityActive,
                     onCleanSelectedApps = viewModel::prepareSelectiveAppsDryRun,
                     onStartBulkTrimCaches = viewModel::prepareBulkTrimCachesDryRun,
                     onRefreshAppCaches = viewModel::refreshAppCaches,
@@ -341,6 +343,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     checks = uiState.diagnosticChecks,
                     isRunningDiagnostics = uiState.isRunningDiagnostics,
                     shizukuState = shizukuState,
+                    accessibilityActive = accessibilityActive,
                     settings = settings,
                     exclusions = exclusions,
                     onRequestShizuku = viewModel::requestShizukuPermission,
@@ -382,6 +385,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
             isManualPlan = uiState.pendingDryRunIsManual,
             trashModeEnabled = settings.trashModeEnabled,
             shizukuCapabilities = shizukuCapabilities,
+            accessibilityActive = accessibilityActive,
             onToggleAction = viewModel::toggleDryRunAction,
             onDismiss = viewModel::dismissDryRun,
             onConfirm = viewModel::confirmAndExecuteDryRun
@@ -395,12 +399,17 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
             apps = uiState.scanResult?.apps.orEmpty(),
             shizukuState = shizukuState,
             shizukuCapabilities = shizukuCapabilities,
+            accessibilityActive = accessibilityActive,
             initialOpenedPackage = autoOpenedFallbackPkg,
             onRefreshFallbackCaches = viewModel::refreshAppCaches,
             onTriggerBulkTrimCaches = {
                 showReportDialog = false
                 autoOpenedFallbackPkg = null
                 viewModel.prepareBulkTrimCachesDryRun()
+            },
+            onStartAccessibilityAutoClean = { pkgs ->
+                autoOpenedFallbackPkg = pkgs.firstOrNull()
+                viewModel.startAccessibilityCacheQueue(pkgs)
             },
             onDismiss = {
                 showReportDialog = false

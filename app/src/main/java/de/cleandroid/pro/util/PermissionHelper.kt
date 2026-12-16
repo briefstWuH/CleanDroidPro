@@ -16,6 +16,8 @@ import android.provider.Settings
 import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import de.cleandroid.pro.accessibility.AccessibilityCacheAutomationBus
+import de.cleandroid.pro.accessibility.CleanDroidCacheAccessibilityService
 import java.io.File
 import java.util.Locale
 
@@ -63,6 +65,28 @@ object PermissionHelper {
      */
     fun createNativeStorageManagerIntent(): Intent =
         Intent(StorageManager.ACTION_MANAGE_STORAGE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    fun createAccessibilitySettingsIntent(): Intent =
+        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+
+    fun isAccessibilityServiceEnabled(context: Context): Boolean {
+        if (AccessibilityCacheAutomationBus.isServiceConnected()) return true
+        val enabledServices = runCatching {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+            )
+        }.getOrNull().orEmpty()
+        if (enabledServices.isBlank()) return false
+        val fullComponent = "${context.packageName}/${CleanDroidCacheAccessibilityService::class.java.name}"
+        val shortComponent = "${context.packageName}/.accessibility.${CleanDroidCacheAccessibilityService::class.java.simpleName}"
+        return enabledServices.split(':')
+            .any { entry ->
+                val trimmed = entry.trim()
+                trimmed.equals(fullComponent, ignoreCase = true) ||
+                    trimmed.equals(shortComponent, ignoreCase = true)
+            }
+    }
 
     private fun Context.findActivity(): Activity? {
         var current: Context? = this

@@ -266,6 +266,24 @@ class DiagnosticsEngine(
             )
         )
 
+        // 11. Optional Accessibility Auto-Cache Assistant
+        val hasAccessibility = PermissionHelper.isAccessibilityServiceEnabled(context)
+        checks.add(
+            DiagnosticCheck(
+                id = "accessibility_auto_cache",
+                title = "Auto-Cache-Assistent (Bedienungshilfe, optional)",
+                passed = hasAccessibility,
+                detail = if (hasAccessibility) {
+                    "Aktiv – automatisches ‚Speicher & Cache‘ → ‚Cache leeren‘ für einzelne Apps bereit (nur com.android.settings)."
+                } else {
+                    "Optional inaktiv – ohne Bedienungshilfe öffnet Android zunächst das App-Info-Menü."
+                },
+                recommendation = if (!hasAccessibility) {
+                    "Optional unter Bedienungshilfe aktivieren (bei Sideload-APK zuerst unter App-Info → ⋮ → Eingeschränkte Einstellungen zulassen)."
+                } else null
+            )
+        )
+
         return checks
     }
 
