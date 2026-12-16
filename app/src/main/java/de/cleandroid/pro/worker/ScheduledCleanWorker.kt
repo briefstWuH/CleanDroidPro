@@ -2,7 +2,10 @@ package de.cleandroid.pro.worker
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.os.Environment
 import androidx.core.app.NotificationCompat
 import androidx.work.Constraints
@@ -12,14 +15,18 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import de.cleandroid.pro.R
+import de.cleandroid.pro.data.local.AppSizeSnapshotEntity
 import de.cleandroid.pro.data.local.CleanDroidDatabase
 import de.cleandroid.pro.data.local.CleaningHistoryEntity
 import de.cleandroid.pro.data.local.SettingsRepository
+import de.cleandroid.pro.data.local.StorageSnapshotEntity
 import de.cleandroid.pro.domain.cleaner.CacheCleanerGateway
 import de.cleandroid.pro.domain.cleaner.CleaningOrchestrator
 import de.cleandroid.pro.domain.cleaner.StorageMeter
+import de.cleandroid.pro.domain.model.CleaningExecutionReport
 import de.cleandroid.pro.domain.model.ScheduleFrequency
 import de.cleandroid.pro.domain.model.ShizukuConnectionState
+import de.cleandroid.pro.domain.safety.QuarantineManager
 import de.cleandroid.pro.domain.scanner.StorageScannerEngine
 import de.cleandroid.pro.shizuku.ShizukuBridge
 import de.cleandroid.pro.util.PermissionHelper
@@ -45,79 +52,187 @@ class ScheduledCleanWorker(
         val shizukuBridge = ShizukuBridge(applicationContext)
         val scanner = StorageScannerEngine(applicationContext)
 
-        val scanResult = scanner.runFullScan(
-            excludedPackages = excludedPackages,
-            excludedPaths = excludedPaths,
-            largeFileThresholdBytes = settings.largeFileThresholdMb * 1024L * 1024L,
-            oldApkDaysThreshold = settings.oldApkDaysThreshold,
-            excludeWorkProfile = settings.excludeWorkProfileByDefault,
-            onProgress = {}
-        )
+        try {
+            QuarantineManager.create(applicationContext, db.quarantineDao()).purgeExpired()
 
-        val orchestrator = CleaningOrchestrator(
-            cacheGateway = object : CacheCleanerGateway {
-                override fun currentShizukuState(): ShizukuConnectionState = shizukuBridge.refreshConnectionState()
-                override suspend fun clearAppCacheOnly(
-                    packageName: String,
-                    excludedPackages: Set<String>,
-                    managedProfilePackages: Set<String>
-                ): Pair<Boolean, String> {
-                    val res = shizukuBridge.clearPackageCacheOnly(packageName, excludedPackages, managedProfilePackages)
-                    return res.success to res.output
+            // Note: includeDuplicates = false & tempFileMinAgeHours = settings.tempFileMinAgeHours
+            // plus scanner.measureAppCaches will be wired in Phase 2.2 after Welle 2A merges.
+            val scanResult = scanner.runFullScan(
+                excludedPackages = excludedPackages,
+                excludedPaths = excludedPaths,
+                largeFileThresholdBytes = settings.largeFileThresholdMb * 1024L * 1024L,
+                oldApkDaysThreshold = settings.oldApkDaysThreshold,
+                excludeWorkProfile = settings.excludeWorkProfileByDefault,
+                onProgress = {}
+            )
+
+            val shizukuReady = shizukuBridge.refreshConnectionState() == ShizukuConnectionState.CONNECTED_READY
+            val orchestrator = CleaningOrchestrator(
+                cacheGateway = object : CacheCleanerGateway {
+                    override fun currentShizukuState(): ShizukuConnectionState = shizukuBridge.refreshConnectionState()
+                    override suspend fun clearAppCacheOnly(
+                        packageName: String,
+                        excludedPackages: Set<String>,
+                        managedProfilePackages: Set<String>
+                    ): Pair<Boolean, String> {
+                        val res = shizukuBridge.clearPackageCacheOnly(packageName, excludedPackages, managedProfilePackages)
+                        return res.success to res.output
+                    }
+
+                    override suspend fun trimSystemCaches(targetBytes: Long): Pair<Boolean, String> {
+                        val res = shizukuBridge.trimSystemCaches(targetBytes)
+                        return res.success to res.output
+                    }
+                },
+                storageMeter = object : StorageMeter {
+                    override fun availableBytes(): Long = scanner.measureAvailableDataBytes()
+                },
+                allowedStorageRoot = Environment.getExternalStorageDirectory()
+            )
+
+            // Scheduled background runs ONLY execute pre-approved safe categories (never manual-review items)
+            val dryRunPlan = orchestrator.buildSafeDryRunPlan(
+                apps = scanResult.apps,
+                files = scanResult.files,
+                excludedPackages = excludedPackages,
+                excludedPaths = excludedPaths,
+                includeAppCaches = settings.scheduleCleanAppCaches && shizukuReady,
+                includeTempFiles = settings.scheduleCleanTempFiles,
+                includeOldApks = settings.scheduleCleanOldApks,
+                includeIncompleteDownloads = settings.scheduleCleanIncompleteDownloads
+            ).copy(dryRunReviewed = true)
+
+            var report: CleaningExecutionReport? = null
+            if (dryRunPlan.actions.isNotEmpty()) {
+                val managedPackages = scanResult.apps.filter { it.isWorkProfileOrManaged }.map { it.packageName }.toSet()
+                val executionReport = orchestrator.executeReviewedPlan(
+                    plan = dryRunPlan,
+                    excludedPackages = excludedPackages,
+                    excludedPaths = excludedPaths,
+                    managedProfilePackages = managedPackages,
+                    oldApkAgeMillis = settings.oldApkDaysThreshold * DAY_MILLIS,
+                    tempFileMinAgeMillis = settings.tempFileMinAgeHours * HOUR_MILLIS
+                )
+                report = executionReport
+
+                db.historyDao().insert(
+                    CleaningHistoryEntity(
+                        timestampMillis = executionReport.finishedAtMillis,
+                        triggerSource = "WORK_MANAGER",
+                        measuredFreedBytes = executionReport.measuredFreedBytes,
+                        estimatedFreedBytes = executionReport.estimatedFreedBytes,
+                        itemsCleanedCount = executionReport.succeededCount,
+                        shizukuUsed = dryRunPlan.usesShizuku,
+                        dryRunVerified = true,
+                        summary = executionReport.summary
+                    )
+                )
+
+                if (settings.notificationsEnabled && PermissionHelper.hasNotificationPermission(applicationContext)) {
+                    postCompletionNotification(
+                        applicationContext,
+                        executionReport.measuredFreedBytes,
+                        executionReport.succeededCount
+                    )
                 }
-            },
-            storageMeter = object : StorageMeter {
-                override fun availableBytes(): Long = scanner.measureAvailableDataBytes()
-            },
-            allowedStorageRoot = Environment.getExternalStorageDirectory()
-        )
+            }
 
-        // Scheduled background runs ONLY execute pre-approved safe categories (never manual-review items)
-        val dryRunPlan = orchestrator.buildSafeDryRunPlan(
-            apps = scanResult.apps,
-            files = scanResult.files,
-            excludedPackages = excludedPackages,
-            excludedPaths = excludedPaths,
-            includeAppCaches = shizukuBridge.refreshConnectionState() == ShizukuConnectionState.CONNECTED_READY
-        ).copy(dryRunReviewed = true)
+            persistSnapshotsAndRefreshWidget(
+                db = db,
+                scanResult = scanResult,
+                report = report
+            )
 
-        if (dryRunPlan.actions.isEmpty()) {
             return Result.success()
+        } finally {
+            shizukuBridge.unbindService()
         }
+    }
 
-        val managedPackages = scanResult.apps.filter { it.isWorkProfileOrManaged }.map { it.packageName }.toSet()
-        val report = orchestrator.executeReviewedPlan(
-            plan = dryRunPlan,
-            excludedPackages = excludedPackages,
-            excludedPaths = excludedPaths,
-            managedProfilePackages = managedPackages
-        )
+    private suspend fun persistSnapshotsAndRefreshWidget(
+        db: CleanDroidDatabase,
+        scanResult: de.cleandroid.pro.domain.model.FullScanResult,
+        report: CleaningExecutionReport?
+    ) {
+        val overview = scanResult.storageOverview
+        val snapshotTime = report?.finishedAtMillis ?: scanResult.timestampMillis
+        val availableBytes = report?.availableAfterBytes ?: overview.availableBytes
+        val usedBytes = if (report != null) {
+            (overview.totalBytes - availableBytes).coerceAtLeast(0L)
+        } else {
+            overview.usedBytes
+        }
+        val cleanedEstimate = if (report != null) {
+            if (report.failedCount == 0) report.estimatedFreedBytes
+            else (report.deletedFilesBytes + report.measuredCacheDeltaBytes)
+        } else {
+            0L
+        }
+        val safeReclaimableBytes = (overview.safeReclaimableBytes - cleanedEstimate).coerceAtLeast(0L)
 
-        db.historyDao().insert(
-            CleaningHistoryEntity(
-                timestampMillis = report.finishedAtMillis,
-                triggerSource = "WORK_MANAGER",
-                measuredFreedBytes = report.measuredFreedBytes,
-                estimatedFreedBytes = report.estimatedFreedBytes,
-                itemsCleanedCount = report.succeededCount,
-                shizukuUsed = dryRunPlan.usesShizuku,
-                dryRunVerified = true,
-                summary = report.summary
+        val snapshotDao = db.snapshotDao()
+        snapshotDao.insertSnapshot(
+            StorageSnapshotEntity(
+                timestampMillis = snapshotTime,
+                totalBytes = overview.totalBytes,
+                usedBytes = usedBytes,
+                availableBytes = availableBytes,
+                safeReclaimableBytes = safeReclaimableBytes
             )
         )
 
-        if (settings.notificationsEnabled && PermissionHelper.hasNotificationPermission(applicationContext)) {
-            postCompletionNotification(applicationContext, report.measuredFreedBytes, report.succeededCount)
+        val topApps = scanResult.apps
+            .sortedByDescending { it.totalBytes }
+            .take(TOP_APP_SNAPSHOT_LIMIT)
+            .map { app ->
+                AppSizeSnapshotEntity(
+                    snapshotTimestampMillis = snapshotTime,
+                    packageName = app.packageName,
+                    appName = app.appName,
+                    totalBytes = app.totalBytes,
+                    cacheBytes = app.cacheBytes
+                )
+            }
+        if (topApps.isNotEmpty()) {
+            snapshotDao.insertAppSnapshots(topApps)
         }
 
-        return Result.success()
+        applicationContext
+            .getSharedPreferences(WIDGET_CACHE_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong("total_bytes", overview.totalBytes)
+            .putLong("used_bytes", usedBytes)
+            .putLong("available_bytes", availableBytes)
+            .putLong("safe_reclaimable_bytes", safeReclaimableBytes)
+            .putLong("updated_at_millis", snapshotTime)
+            .apply()
+
+        val widgetManager = AppWidgetManager.getInstance(applicationContext) ?: return
+        val widgetProvider = ComponentName(applicationContext.packageName, WIDGET_PROVIDER_CLASS)
+        val appWidgetIds = runCatching { widgetManager.getAppWidgetIds(widgetProvider) }.getOrDefault(IntArray(0))
+        if (appWidgetIds.isNotEmpty()) {
+            val updateIntent = Intent(AppWidgetManager.ACTION_APPWIDGET_UPDATE).apply {
+                component = widgetProvider
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, appWidgetIds)
+            }
+            applicationContext.sendBroadcast(updateIntent)
+        }
     }
 
     companion object {
         private const val UNIQUE_WORK_NAME = "cleandroid_pro_scheduled_clean"
         private const val CHANNEL_ID = "cleandroid_cleaning_reports"
+        private const val WIDGET_CACHE_PREFS = "cleandroid_widget_cache"
+        private const val WIDGET_PROVIDER_CLASS = "de.cleandroid.pro.widget.StorageWidgetProvider"
+        private const val TOP_APP_SNAPSHOT_LIMIT = 30
+        private const val HOUR_MILLIS = 60L * 60L * 1000L
+        private const val DAY_MILLIS = 24L * HOUR_MILLIS
 
-        fun schedule(context: Context, frequency: ScheduleFrequency) {
+        fun schedule(
+            context: Context,
+            frequency: ScheduleFrequency,
+            requireCharging: Boolean = false
+        ) {
             val workManager = WorkManager.getInstance(context)
             if (frequency == ScheduleFrequency.OFF) {
                 workManager.cancelUniqueWork(UNIQUE_WORK_NAME)
@@ -128,6 +243,7 @@ class ScheduledCleanWorker(
             val constraints = Constraints.Builder()
                 .setRequiresBatteryNotLow(true)
                 .setRequiresDeviceIdle(true)
+                .setRequiresCharging(requireCharging)
                 .build()
 
             val request = PeriodicWorkRequestBuilder<ScheduledCleanWorker>(intervalDays, TimeUnit.DAYS)
