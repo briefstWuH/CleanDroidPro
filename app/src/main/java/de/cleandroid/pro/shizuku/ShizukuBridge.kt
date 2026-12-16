@@ -13,10 +13,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import kotlin.coroutines.resume
+
+enum class PermissionRequestOutcome {
+    REQUESTED,
+    RATIONALE_NEEDED,
+    UNAVAILABLE
+}
 
 data class ShizukuExecutionResult(
     val success: Boolean,
@@ -34,20 +42,83 @@ class ShizukuBridge(private val context: Context) {
     companion object {
         const val SHIZUKU_PERMISSION_REQUEST_CODE = 1801
         private const val SHIZUKU_MANAGER_PKG = "moe.shizuku.privileged.api"
+        private const val BIND_TIMEOUT_MS = 4_000L
+
+        internal fun parseServiceResponse(raw: String): ShizukuExecutionResult {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) {
+                return ShizukuExecutionResult(
+                    success = false,
+                    exitCode = 1,
+                    output = "Leere Antwort vom Shizuku UserService",
+                    requiresNativeFallback = true
+                )
+            }
+
+            val parts = trimmed.split("|", limit = 2)
+            val prefix = parts.firstOrNull().orEmpty()
+            val parsedExit = if (prefix.startsWith("EXIT:", ignoreCase = true)) {
+                prefix.substring(5).trim().toIntOrNull()
+            } else {
+                null
+            }
+            val rawBody = if (parsedExit != null) {
+                parts.getOrNull(1).orEmpty()
+            } else {
+                trimmed
+            }
+
+            val isDenied = parsedExit == 126 || rawBody.startsWith("DENIED:", ignoreCase = true)
+            val isTimeout = parsedExit == 124 || rawBody.startsWith("TIMEOUT:", ignoreCase = true)
+            val exitCode = when {
+                parsedExit != null -> parsedExit
+                isDenied -> 126
+                isTimeout -> 124
+                else -> 1
+            }
+
+            val unsupportedOrSecurityError = rawBody.contains("Unknown option", ignoreCase = true) ||
+                rawBody.contains("IllegalArgumentException", ignoreCase = true) ||
+                rawBody.contains("SecurityException", ignoreCase = true)
+
+            val success = exitCode == 0 && !unsupportedOrSecurityError && !isDenied && !isTimeout
+            // Policy rejections (`DENIED`) must not ask the user to manually clear a protected/excluded app.
+            val requiresNativeFallback = !success && !isDenied
+
+            return ShizukuExecutionResult(
+                success = success,
+                exitCode = exitCode,
+                output = rawBody.ifBlank { if (success) "Success" else "Exit $exitCode" },
+                requiresNativeFallback = requiresNativeFallback
+            )
+        }
     }
 
     private val _connectionState = MutableStateFlow(ShizukuConnectionState.BINDER_NOT_RUNNING)
     val connectionState: StateFlow<ShizukuConnectionState> = _connectionState.asStateFlow()
 
+    private val bindMutex = Mutex()
+    private val connectionLock = Any()
+
     @Volatile
     private var boundService: ICleanDroidShellService? = null
+
+    @Volatile
+    private var activeConnection: ServiceConnection? = null
+
+    @Volatile
+    private var activeUserServiceArgs: Shizuku.UserServiceArgs? = null
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         refreshConnectionState()
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        boundService = null
+        synchronized(connectionLock) {
+            boundService = null
+            activeConnection = null
+            activeUserServiceArgs = null
+        }
         refreshConnectionState()
     }
 
@@ -66,6 +137,7 @@ class ShizukuBridge(private val context: Context) {
     }
 
     fun unregisterListeners() {
+        unbindService()
         Shizuku.removeBinderReceivedListener(binderReceivedListener)
         Shizuku.removeBinderDeadListener(binderDeadListener)
         Shizuku.removeRequestPermissionResultListener(permissionResultListener)
@@ -93,12 +165,40 @@ class ShizukuBridge(private val context: Context) {
         return state
     }
 
-    fun requestPermission() {
-        if (Shizuku.pingBinder() && !Shizuku.isPreV11() && !Shizuku.shouldShowRequestPermissionRationale()) {
-            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
-        } else if (Shizuku.pingBinder() && !Shizuku.isPreV11()) {
-            Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+    /**
+     * Checks Shizuku binder availability and requests permission when appropriate.
+     *
+     * Returns [PermissionRequestOutcome.RATIONALE_NEEDED] when Shizuku reports that a rationale
+     * should be shown first (e.g. after a previous denial) so the UI can explain why Shizuku is
+     * needed and subsequently call [forceRequestPermission] if the user confirms.
+     */
+    fun requestPermission(): PermissionRequestOutcome {
+        if (!Shizuku.pingBinder() || Shizuku.isPreV11()) {
+            refreshConnectionState()
+            return PermissionRequestOutcome.UNAVAILABLE
         }
+        if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+            refreshConnectionState()
+            return PermissionRequestOutcome.REQUESTED
+        }
+        if (Shizuku.shouldShowRequestPermissionRationale()) {
+            return PermissionRequestOutcome.RATIONALE_NEEDED
+        }
+        Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+        return PermissionRequestOutcome.REQUESTED
+    }
+
+    /**
+     * Explicitly triggers [Shizuku.requestPermission] even when
+     * [Shizuku.shouldShowRequestPermissionRationale] is true (after the UI rationale was confirmed).
+     */
+    fun forceRequestPermission(): PermissionRequestOutcome {
+        if (!Shizuku.pingBinder() || Shizuku.isPreV11()) {
+            refreshConnectionState()
+            return PermissionRequestOutcome.UNAVAILABLE
+        }
+        Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+        return PermissionRequestOutcome.REQUESTED
     }
 
     suspend fun clearPackageCacheOnly(
@@ -120,19 +220,65 @@ class ShizukuBridge(private val context: Context) {
             )
         }
 
+        executeOnBoundService { service -> service.clearAppCacheOnly(packageName) }
+    }
+
+    suspend fun trimSystemCaches(targetBytes: Long): ShizukuExecutionResult = withContext(Dispatchers.IO) {
+        val validation = ShellCommandValidator.validateTrimCaches(targetBytes)
+        if (validation is ShellCommandValidator.ValidationResult.Denied) {
+            return@withContext ShizukuExecutionResult(
+                success = false,
+                exitCode = 126,
+                output = validation.reason,
+                requiresNativeFallback = false
+            )
+        }
+
+        executeOnBoundService { service -> service.trimSystemCaches(targetBytes) }
+    }
+
+    suspend fun runDiagnosticProbe(): ShizukuExecutionResult = withContext(Dispatchers.IO) {
+        executeOnBoundService(unavailableOutput = "Shizuku-Dienst nicht aktiv.") { service ->
+            service.runDiagnosticProbe()
+        }
+    }
+
+    fun unbindService() {
+        val args: Shizuku.UserServiceArgs?
+        val conn: ServiceConnection?
+        synchronized(connectionLock) {
+            args = activeUserServiceArgs
+            conn = activeConnection
+            boundService = null
+            activeConnection = null
+            activeUserServiceArgs = null
+        }
+        if (args != null && conn != null) {
+            runCatching {
+                Shizuku.unbindUserService(args, conn, true)
+            }
+        }
+    }
+
+    private suspend fun executeOnBoundService(
+        unavailableOutput: String = "Shizuku UserService nicht verbunden – nativer Android-Dialog als Fallback erforderlich.",
+        call: (ICleanDroidShellService) -> String
+    ): ShizukuExecutionResult {
         val service = ensureBoundService()
-            ?: return@withContext ShizukuExecutionResult(
+            ?: return ShizukuExecutionResult(
                 success = false,
                 exitCode = -1,
-                output = "Shizuku UserService nicht verbunden – nativer Android-Dialog als Fallback erforderlich.",
+                output = unavailableOutput,
                 requiresNativeFallback = true
             )
 
         val rawResponse = try {
-            service.clearAppCacheOnly(packageName)
+            call(service)
         } catch (e: Exception) {
-            boundService = null
-            return@withContext ShizukuExecutionResult(
+            synchronized(connectionLock) {
+                boundService = null
+            }
+            return ShizukuExecutionResult(
                 success = false,
                 exitCode = -1,
                 output = "Binder-Fehler: ${e.message}",
@@ -140,30 +286,17 @@ class ShizukuBridge(private val context: Context) {
             )
         }
 
-        parseServiceResponse(rawResponse)
+        return parseServiceResponse(rawResponse)
     }
 
-    suspend fun runDiagnosticProbe(): ShizukuExecutionResult = withContext(Dispatchers.IO) {
-        val service = ensureBoundService()
-            ?: return@withContext ShizukuExecutionResult(
-                success = false,
-                exitCode = -1,
-                output = "Shizuku-Dienst nicht aktiv.",
-                requiresNativeFallback = true
-            )
-        val raw = try {
-            service.runDiagnosticProbe()
-        } catch (e: Exception) {
-            "EXIT:1|${e.message}"
-        }
-        parseServiceResponse(raw)
-    }
-
-    private suspend fun ensureBoundService(): ICleanDroidShellService? {
+    private suspend fun ensureBoundService(): ICleanDroidShellService? = bindMutex.withLock {
         if (refreshConnectionState() != ShizukuConnectionState.CONNECTED_READY) {
-            return null
+            return@withLock null
         }
-        boundService?.takeIf { it.asBinder().isBinderAlive }?.let { return it }
+        boundService?.takeIf { it.asBinder().isBinderAlive }?.let { return@withLock it }
+
+        // Clean up any stale prior connection before binding a fresh UserService instance.
+        unbindService()
 
         val userServiceArgs = Shizuku.UserServiceArgs(
             ComponentName(context.packageName, CleanDroidShizukuUserService::class.java.name)
@@ -173,40 +306,59 @@ class ShizukuBridge(private val context: Context) {
             .debuggable(BuildConfig.DEBUG)
             .version(BuildConfig.VERSION_CODE)
 
-        return withTimeoutOrNull(4_000L) {
+        val service = withTimeoutOrNull(BIND_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 val connection = object : ServiceConnection {
                     override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
                         val stub = service?.let { ICleanDroidShellService.Stub.asInterface(it) }
-                        boundService = stub
+                        synchronized(connectionLock) {
+                            boundService = stub
+                            activeConnection = this
+                            activeUserServiceArgs = userServiceArgs
+                        }
                         if (cont.isActive) cont.resume(stub)
                     }
 
                     override fun onServiceDisconnected(name: ComponentName?) {
-                        boundService = null
+                        synchronized(connectionLock) {
+                            boundService = null
+                        }
+                    }
+
+                    override fun onBindingDied(name: ComponentName?) {
+                        synchronized(connectionLock) {
+                            boundService = null
+                        }
+                        if (cont.isActive) cont.resume(null)
                     }
                 }
+
+                synchronized(connectionLock) {
+                    activeConnection = connection
+                    activeUserServiceArgs = userServiceArgs
+                }
+
+                cont.invokeOnCancellation {
+                    if (boundService == null) {
+                        unbindService()
+                    }
+                }
+
                 try {
                     Shizuku.bindUserService(userServiceArgs, connection)
                 } catch (_: Exception) {
+                    synchronized(connectionLock) {
+                        activeConnection = null
+                        activeUserServiceArgs = null
+                    }
                     if (cont.isActive) cont.resume(null)
                 }
             }
         }
-    }
 
-    private fun parseServiceResponse(raw: String): ShizukuExecutionResult {
-        val parts = raw.split("|", limit = 2)
-        val exitCode = parts.firstOrNull()?.removePrefix("EXIT:")?.toIntOrNull() ?: 1
-        val output = parts.getOrNull(1).orEmpty()
-        val unsupportedFlag = output.contains("Unknown option", ignoreCase = true) ||
-            output.contains("IllegalArgumentException", ignoreCase = true) ||
-            output.contains("SecurityException", ignoreCase = true)
-        return ShizukuExecutionResult(
-            success = exitCode == 0 && !unsupportedFlag,
-            exitCode = exitCode,
-            output = output.ifBlank { if (exitCode == 0) "Success" else "Exit $exitCode" },
-            requiresNativeFallback = exitCode != 0 || unsupportedFlag
-        )
+        if (service == null) {
+            unbindService()
+        }
+        service
     }
 }
