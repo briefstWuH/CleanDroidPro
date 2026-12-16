@@ -12,14 +12,18 @@ enum class ScanCategory(
     ORPHANED_DIR("Verwaiste Dateien & Ordner", autoCleanAllowed = false, manualReviewOnly = true),
     LARGE_FILE("Große Dateien", autoCleanAllowed = false, manualReviewOnly = true),
     DUPLICATE_FILE("Duplikate (SHA-256)", autoCleanAllowed = false, manualReviewOnly = true),
-    UNKNOWN_REVIEW("Unbekannte Dateien (Prüfung)", autoCleanAllowed = false, manualReviewOnly = true)
+    UNKNOWN_REVIEW("Unbekannte Dateien (Prüfung)", autoCleanAllowed = false, manualReviewOnly = true),
+    EMPTY_DIR("Leere Ordner", autoCleanAllowed = false, manualReviewOnly = true),
+    MESSENGER_MEDIA("Messenger-Medien", autoCleanAllowed = false, manualReviewOnly = true)
 }
 
 enum class CleaningMethod {
     SHIZUKU_CACHE_ONLY,
     DIRECT_SAFE_DELETE,
     NATIVE_ANDROID_FALLBACK,
-    SKIPPED_PROTECTED
+    SKIPPED_PROTECTED,
+    SHIZUKU_TRIM_CACHES,
+    MANUAL_SAFE_DELETE
 }
 
 enum class ShizukuConnectionState {
@@ -55,11 +59,13 @@ data class AppStorageInfo(
     val cacheBytes: Long,
     val isSystemApp: Boolean,
     val isWorkProfileOrManaged: Boolean,
-    val isExcluded: Boolean
+    val isExcluded: Boolean,
+    val isProtectedSystemPackage: Boolean = false,
+    val lastUsedMillis: Long? = null
 ) {
     val totalBytes: Long get() = appBytes + dataBytes + cacheBytes
     val cacheCleanable: Boolean
-        get() = cacheBytes > 0L && !isWorkProfileOrManaged && !isExcluded
+        get() = cacheBytes > 0L && !isWorkProfileOrManaged && !isExcluded && !isProtectedSystemPackage
 }
 
 data class ScannedFileItem(
@@ -87,13 +93,36 @@ data class DuplicateGroup(
         get() = if (files.size > 1) fileSizeBytes * (files.size - 1) else 0L
 }
 
+data class FolderSizeInfo(
+    val path: String,
+    val displayName: String,
+    val sizeBytes: Long,
+    val fileCount: Int
+)
+
+data class MessengerMediaGroup(
+    val appLabel: String,
+    val bucketLabel: String,
+    val totalBytes: Long,
+    val files: List<ScannedFileItem>
+)
+
+data class AppGrowthInfo(
+    val packageName: String,
+    val appName: String,
+    val currentBytes: Long,
+    val deltaBytes: Long
+)
+
 data class FullScanResult(
     val timestampMillis: Long,
     val storageOverview: StorageOverview,
     val apps: List<AppStorageInfo>,
     val files: List<ScannedFileItem>,
     val duplicateGroups: List<DuplicateGroup>,
-    val warnings: List<String> = emptyList()
+    val warnings: List<String> = emptyList(),
+    val topFolders: List<FolderSizeInfo> = emptyList(),
+    val messengerGroups: List<MessengerMediaGroup> = emptyList()
 )
 
 data class DryRunAction(
@@ -103,7 +132,9 @@ data class DryRunAction(
     val estimatedBytes: Long,
     val method: CleaningMethod,
     val exactCommand: String? = null,
-    val skipReason: String? = null
+    val skipReason: String? = null,
+    val actionId: String = java.util.UUID.randomUUID().toString(),
+    val selected: Boolean = true
 )
 
 data class DryRunPlan(
@@ -128,7 +159,10 @@ data class CleaningExecutionReport(
     val failedCount: Int,
     val fallbackRequiredPackages: List<String>,
     val summary: String,
-    val logs: List<String>
+    val logs: List<String>,
+    val measuredCacheDeltaBytes: Long = 0L,
+    val deletedFilesBytes: Long = 0L,
+    val quarantinedCount: Int = 0
 )
 
 data class DiagnosticCheck(

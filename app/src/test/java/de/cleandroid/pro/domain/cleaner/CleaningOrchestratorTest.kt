@@ -37,7 +37,10 @@ class CleaningOrchestratorTest {
 
     @Test
     fun `deletes only safe temp files, skips protected media, and measures real freed bytes`() = runTest {
-        val safeTemp = File(tempFolder.root, "buffer.tmp").apply { writeBytes(ByteArray(8192)) }
+        val safeTemp = File(tempFolder.root, "buffer.tmp").apply {
+            writeBytes(ByteArray(8192))
+            setLastModified(System.currentTimeMillis() - (25L * 60L * 60L * 1000L))
+        }
         val photo = File(tempFolder.root, "holiday.jpg").apply { writeBytes(ByteArray(8192)) }
 
         val items = listOf(
@@ -45,7 +48,7 @@ class CleaningOrchestratorTest {
                 path = safeTemp.absolutePath,
                 name = safeTemp.name,
                 sizeBytes = safeTemp.length(),
-                lastModifiedMillis = System.currentTimeMillis() - 100_000L,
+                lastModifiedMillis = safeTemp.lastModified(),
                 category = ScanCategory.SAFE_TEMP,
                 reason = "Temp",
                 isProtected = false

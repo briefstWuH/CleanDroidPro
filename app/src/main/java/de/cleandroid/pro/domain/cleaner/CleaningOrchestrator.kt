@@ -226,6 +226,11 @@ class CleaningOrchestrator(
                 CleaningMethod.SKIPPED_PROTECTED -> {
                     logs.add("ÜBERSPRUNGEN: ${action.targetPathOrPackage}")
                 }
+
+                CleaningMethod.SHIZUKU_TRIM_CACHES,
+                CleaningMethod.MANUAL_SAFE_DELETE -> {
+                    logs.add("ÜBERSPRUNGEN (Welle-2-Stub): ${action.targetPathOrPackage}")
+                }
             }
         }
 
