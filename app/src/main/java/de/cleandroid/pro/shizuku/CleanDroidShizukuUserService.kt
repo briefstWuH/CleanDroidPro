@@ -2,8 +2,8 @@ package de.cleandroid.pro.shizuku
 
 import android.os.Build
 import de.cleandroid.pro.domain.safety.ShellCommandValidator
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /**
@@ -11,6 +11,11 @@ import kotlin.system.exitProcess
  * Avoids deprecated hidden APIs and re-validates every request server-side against ShellCommandValidator.
  */
 class CleanDroidShizukuUserService : ICleanDroidShellService.Stub() {
+
+    companion object {
+        private const val MAX_OUTPUT_BYTES = 64 * 1024
+        private const val DEFAULT_TIMEOUT_SECONDS = 15L
+    }
 
     override fun clearAppCacheOnly(packageName: String?): String {
         val pkg = packageName.orEmpty()
@@ -34,27 +39,108 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub() {
     override fun runDiagnosticProbe(): String {
         val sdkInt = Build.VERSION.SDK_INT
         val release = Build.VERSION.RELEASE ?: "unknown"
-        // Read-only probe checking pm clear help text for `--cache-only` availability on this Android build
-        val helpOutput = executeAllowlistedProcess(listOf("pm", "clear"))
-        val supportsCacheOnly = helpOutput.contains("--cache-only", ignoreCase = true) || sdkInt >= 34
-        return "EXIT:0|SDK=$sdkInt;RELEASE=$release;UID=${android.os.Process.myUid()};CACHE_ONLY_FLAG=$supportsCacheOnly"
+        // Read-only probe checking `cmd package help` (with `pm help` fallback) for `--cache-only` and `trim-caches`.
+        val cmdHelpRaw = executeAllowlistedProcess(listOf("cmd", "package", "help"))
+        val cmdHelpBody = extractValidHelpOutput(cmdHelpRaw)
+        val needsPmFallback = !cmdHelpRaw.startsWith("EXIT:0|") ||
+            cmdHelpBody.isBlank() ||
+            !cmdHelpBody.contains("--cache-only", ignoreCase = true) ||
+            !cmdHelpBody.contains("trim-caches", ignoreCase = true)
+
+        val pmHelpBody = if (needsPmFallback) {
+            extractValidHelpOutput(executeAllowlistedProcess(listOf("pm", "help")))
+        } else {
+            ""
+        }
+
+        val combinedHelp = "$cmdHelpBody\n$pmHelpBody"
+        val supportsCacheOnly = combinedHelp.contains("--cache-only", ignoreCase = true)
+        val supportsTrimCaches = combinedHelp.contains("trim-caches", ignoreCase = true)
+        return "EXIT:0|SDK=$sdkInt;RELEASE=$release;UID=${android.os.Process.myUid()};CACHE_ONLY_FLAG=$supportsCacheOnly;TRIM_CACHES=$supportsTrimCaches"
     }
 
     override fun destroy() {
         exitProcess(0)
     }
 
-    private fun executeAllowlistedProcess(argv: List<String>): String {
+    private fun extractValidHelpOutput(raw: String): String {
+        if (raw.startsWith("EXIT:124|TIMEOUT:", ignoreCase = true) ||
+            raw.startsWith("EXIT:1|EXCEPTION:", ignoreCase = true)
+        ) {
+            return ""
+        }
+        return raw.substringAfter('|', "")
+    }
+
+    private fun executeAllowlistedProcess(
+        argv: List<String>,
+        timeoutSeconds: Long = DEFAULT_TIMEOUT_SECONDS
+    ): String {
+        var process: Process? = null
         return try {
-            val process = ProcessBuilder(argv)
+            val proc = ProcessBuilder(argv)
                 .redirectErrorStream(true)
                 .start()
-            val output = BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                reader.readText().trim()
+            process = proc
+
+            val outputLock = Any()
+            val outputStream = ByteArrayOutputStream()
+            var truncated = false
+            val readerThread = Thread({
+                try {
+                    val buffer = ByteArray(4096)
+                    proc.inputStream.use { input ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            if (read == 0) continue
+                            synchronized(outputLock) {
+                                val remaining = MAX_OUTPUT_BYTES - outputStream.size()
+                                if (remaining > 0) {
+                                    val toWrite = minOf(read, remaining)
+                                    outputStream.write(buffer, 0, toWrite)
+                                    if (read > remaining) {
+                                        truncated = true
+                                    }
+                                } else {
+                                    truncated = true
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Stream closed on timeout or process termination.
+                }
+            }, "cleandroid-proc-reader").apply {
+                isDaemon = true
+                start()
             }
-            val exitCode = process.waitFor()
+
+            val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                runCatching { proc.inputStream.close() }
+                runCatching { readerThread.join(500L) }
+                return "EXIT:124|TIMEOUT:Prozess nach ${timeoutSeconds}s abgebrochen"
+            }
+
+            runCatching { readerThread.join(2_000L) }
+            val exitCode = proc.exitValue()
+            val (rawText, wasTruncated) = synchronized(outputLock) {
+                String(outputStream.toByteArray(), Charsets.UTF_8).trim() to truncated
+            }
+            val output = if (wasTruncated && rawText.isNotEmpty()) {
+                "$rawText [truncated]"
+            } else {
+                rawText
+            }
             "EXIT:$exitCode|$output"
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            process?.destroyForcibly()
+            "EXIT:1|EXCEPTION:${e.javaClass.simpleName}:${e.message}"
         } catch (e: Exception) {
+            process?.destroyForcibly()
             "EXIT:1|EXCEPTION:${e.javaClass.simpleName}:${e.message}"
         }
     }

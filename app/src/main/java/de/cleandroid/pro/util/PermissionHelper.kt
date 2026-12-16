@@ -1,7 +1,9 @@
 package de.cleandroid.pro.util
 
 import android.Manifest
+import android.app.Activity
 import android.app.AppOpsManager
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,7 +12,11 @@ import android.os.Environment
 import android.os.Process
 import android.os.storage.StorageManager
 import android.provider.Settings
+import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
+import java.util.Locale
 
 object PermissionHelper {
 
@@ -56,4 +62,65 @@ object PermissionHelper {
      */
     fun createNativeStorageManagerIntent(): Intent =
         Intent(StorageManager.ACTION_MANAGE_STORAGE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    fun launchIntentSafely(context: Context, intent: Intent): Boolean {
+        return runCatching {
+            val safeIntent = if (context !is Activity &&
+                (intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) == 0
+            ) {
+                Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            } else {
+                intent
+            }
+            context.startActivity(safeIntent)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun createOpenFileIntent(context: Context, file: File): Intent? {
+        if (!file.exists() || !file.isFile) return null
+        return runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            val extension = file.extension.lowercase(Locale.ROOT)
+            val mimeType = if (extension.isNotEmpty()) {
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+            } else {
+                null
+            } ?: "*/*"
+
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mimeType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }.getOrNull()
+    }
+
+    fun queryLastUsedMap(context: Context, lookbackDays: Long = 90L): Map<String, Long> {
+        if (!hasUsageStatsPermission(context)) return emptyMap()
+        val usageStatsManager = context.getSystemService(UsageStatsManager::class.java) ?: return emptyMap()
+        val safeDays = lookbackDays.coerceAtLeast(1L)
+        val endMillis = System.currentTimeMillis()
+        val startMillis = (endMillis - safeDays * 86_400_000L).coerceAtLeast(0L)
+
+        val stats = runCatching {
+            usageStatsManager.queryUsageStats(UsageStatsManager.INTERVAL_BEST, startMillis, endMillis)
+        }.getOrNull().orEmpty()
+
+        val result = mutableMapOf<String, Long>()
+        for (stat in stats) {
+            val pkg = stat.packageName ?: continue
+            val lastUsed = stat.lastTimeUsed
+            if (pkg.isBlank() || lastUsed <= 0L) continue
+            val previous = result[pkg]
+            if (previous == null || lastUsed > previous) {
+                result[pkg] = lastUsed
+            }
+        }
+        return result
+    }
 }

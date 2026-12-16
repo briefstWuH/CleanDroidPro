@@ -9,28 +9,70 @@ import de.cleandroid.pro.domain.safety.FileSafetyGuard
 import de.cleandroid.pro.domain.safety.ShellCommandValidator
 import de.cleandroid.pro.shizuku.ShizukuBridge
 import de.cleandroid.pro.util.PermissionHelper
+import java.io.File
 
 /**
- * Self-diagnostics engine verifying Android 18 / Pixel 8 Pro runtime compatibility,
- * permissions, Shizuku Binder IPC, Work Profile isolation, and live safety guardrails.
+ * Self-diagnostics engine verifying Android 14+ / Pixel runtime compatibility,
+ * permissions, Shizuku Binder IPC, quarantine storage, Work Profile isolation, and safety guardrails.
  */
 class DiagnosticsEngine(
     private val context: Context,
     private val shizukuBridge: ShizukuBridge
 ) {
+    companion object {
+        internal fun parseProbeFlags(output: String?): Map<String, String> {
+            if (output.isNullOrBlank()) return emptyMap()
+            return output.split(';')
+                .mapNotNull { entry ->
+                    val sepIdx = entry.indexOf('=')
+                    if (sepIdx <= 0) null
+                    else entry.substring(0, sepIdx).trim() to entry.substring(sepIdx + 1).trim()
+                }
+                .toMap()
+        }
+
+        fun formatReportText(checks: List<DiagnosticCheck>): String {
+            val passedCount = checks.count { it.passed }
+            return buildString {
+                appendLine("CleanDroid Pro – Diagnosebericht (Offline)")
+                appendLine("Bestanden: $passedCount / ${checks.size}")
+                if (checks.isEmpty()) {
+                    append("Keine Diagnoseprüfungen vorhanden.")
+                    return@buildString
+                }
+                checks.forEachIndexed { index, check ->
+                    appendLine()
+                    val status = if (check.passed) "[OK]" else "[FEHLER]"
+                    appendLine("${index + 1}. $status ${check.title} (${check.id})")
+                    appendLine("   Detail: ${check.detail}")
+                    val rec = check.recommendation?.trim()
+                    if (!rec.isNullOrEmpty()) {
+                        append("   Empfehlung: $rec")
+                        if (index < checks.lastIndex) appendLine()
+                    }
+                }
+            }.trimEnd()
+        }
+    }
+
     suspend fun runAllChecks(): List<DiagnosticCheck> {
         val checks = mutableListOf<DiagnosticCheck>()
 
         // 1. Device & Android API check
         val deviceInfo = "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+        val apiCompatible = Build.VERSION.SDK_INT >= 34
         checks.add(
             DiagnosticCheck(
                 id = "device_api",
-                title = "Gerät & Android-API-Kompatibilität",
-                passed = Build.VERSION.SDK_INT >= 34,
-                detail = deviceInfo,
-                recommendation = if (Build.VERSION.SDK_INT >= 37) {
-                    "Android 18+ erkannt: Erweiterte Binder- & Scoped-Storage-Prüfungen aktiv."
+                title = "Android 14+ / Pixel-Kompatibilität",
+                passed = apiCompatible,
+                detail = if (apiCompatible) {
+                    "$deviceInfo · Android 14+ / Pixel-Kompatibilität aktiv."
+                } else {
+                    "$deviceInfo · Nicht unterstützte API-Stufe."
+                },
+                recommendation = if (!apiCompatible) {
+                    "Mindestens Android 14 (API 34) erforderlich."
                 } else null
             )
         )
@@ -77,31 +119,114 @@ class DiagnosticsEngine(
             )
         )
 
-        // 5. Shizuku status & live `--cache-only` probe
+        // 5. Notification permission (POST_NOTIFICATIONS)
+        val hasNotifications = PermissionHelper.hasNotificationPermission(context)
+        checks.add(
+            DiagnosticCheck(
+                id = "post_notifications",
+                title = "Benachrichtigungen (POST_NOTIFICATIONS)",
+                passed = hasNotifications,
+                detail = if (hasNotifications) {
+                    "Aktiv – Statusmeldungen nach geplanter Bereinigung erlaubt."
+                } else {
+                    "Nicht erteilt – geplante Bereinigungen laufen ohne Abschluss-Benachrichtigung."
+                },
+                recommendation = if (!hasNotifications) {
+                    "Benachrichtigungsberechtigung in den App-Einstellungen freigeben, falls Statusmeldungen gewünscht sind."
+                } else null
+            )
+        )
+
+        // 6. Shizuku status & live `--cache-only` / `trim-caches` probe
         val shizukuState = shizukuBridge.refreshConnectionState()
         val probe = if (shizukuState == ShizukuConnectionState.CONNECTED_READY) {
             shizukuBridge.runDiagnosticProbe()
         } else null
+        val probeFlags = parseProbeFlags(probe?.output)
+        val cacheOnlySupported = probeFlags["CACHE_ONLY_FLAG"]?.toBooleanStrictOrNull()
+        val trimCachesSupported = probeFlags["TRIM_CACHES"]?.toBooleanStrictOrNull()
 
+        val shizukuCacheOnlyPassed = shizukuState == ShizukuConnectionState.CONNECTED_READY &&
+            probe?.success == true &&
+            cacheOnlySupported != false
         checks.add(
             DiagnosticCheck(
                 id = "shizuku_ipc",
                 title = "Shizuku Binder & 'pm clear --cache-only' Kompatibilität",
-                passed = shizukuState == ShizukuConnectionState.CONNECTED_READY && probe?.success == true,
+                passed = shizukuCacheOnlyPassed,
                 detail = when (shizukuState) {
-                    ShizukuConnectionState.CONNECTED_READY -> "Verbunden: ${probe?.output ?: "Bereit"}"
+                    ShizukuConnectionState.CONNECTED_READY -> {
+                        if (cacheOnlySupported == false) {
+                            "Verbunden, aber '--cache-only' nicht erkannt (${probe?.output ?: "keine Probe-Ausgabe"})."
+                        } else {
+                            "Verbunden: ${probe?.output ?: "Bereit"}"
+                        }
+                    }
                     ShizukuConnectionState.PERMISSION_REQUIRED -> "Shizuku läuft, Berechtigung ausstehend."
                     ShizukuConnectionState.BINDER_NOT_RUNNING -> "Shizuku-Dienst nicht gestartet (Fallback auf native Android-Dialoge aktiv)."
                     ShizukuConnectionState.NOT_INSTALLED -> "Shizuku nicht installiert (nativer Android-Fallback aktiv)."
                     ShizukuConnectionState.UNSUPPORTED_VERSION -> "Shizuku-Version veraltet (< v11)."
                 },
-                recommendation = if (shizukuState != ShizukuConnectionState.CONNECTED_READY) {
-                    "Shizuku per Wireless Debugging starten oder nativen Bereinigungsdialog verwenden."
+                recommendation = when {
+                    shizukuState != ShizukuConnectionState.CONNECTED_READY ->
+                        "Shizuku per Wireless Debugging starten oder nativen Bereinigungsdialog verwenden."
+                    !shizukuCacheOnlyPassed ->
+                        "Nativen Bereinigungsdialog als Fallback verwenden, da '--cache-only' in der Probe nicht bestätigt wurde."
+                    else -> null
+                }
+            )
+        )
+
+        // 7. `pm trim-caches` support from Shizuku diagnostic probe
+        val trimCachesPassed = shizukuState == ShizukuConnectionState.CONNECTED_READY &&
+            probe?.success == true &&
+            trimCachesSupported == true
+        checks.add(
+            DiagnosticCheck(
+                id = "shizuku_trim_caches",
+                title = "System-Cache-Trimmung ('pm trim-caches')",
+                passed = trimCachesPassed,
+                detail = when {
+                    shizukuState != ShizukuConnectionState.CONNECTED_READY ->
+                        "Nicht prüfbar – Shizuku nicht verbunden (${shizukuState.name})."
+                    probe == null || !probe.success ->
+                        "Probe fehlgeschlagen: ${probe?.output ?: "Keine Antwort"}."
+                    trimCachesSupported == true ->
+                        "Unterstützt – 'pm trim-caches' in Paketmanager-Hilfe erkannt."
+                    else ->
+                        "Nicht erkannt – 'pm trim-caches' in Paketmanager-Hilfe nicht gefunden."
+                },
+                recommendation = if (!trimCachesPassed) {
+                    "App-spezifische Bereinigung oder nativen Speichermanager verwenden."
                 } else null
             )
         )
 
-        // 6. Work profile isolation check
+        // 8. Local quarantine folder writability check
+        val quarantineBaseDir = context.getExternalFilesDir(null) ?: context.filesDir
+        val quarantineDir = File(quarantineBaseDir, "quarantine")
+        val quarantineWritable = runCatching {
+            (quarantineDir.exists() || quarantineDir.mkdirs()) &&
+                quarantineDir.isDirectory &&
+                quarantineDir.canWrite()
+        }.getOrDefault(false)
+        checks.add(
+            DiagnosticCheck(
+                id = "quarantine_storage",
+                title = "Lokaler Quarantäne-Ordner (Papierkorb)",
+                passed = quarantineWritable,
+                detail = if (quarantineWritable) {
+                    "Beschreibbar: ${quarantineDir.absolutePath}"
+                } else {
+                    "Nicht beschreibbar: ${quarantineDir.absolutePath}"
+                },
+                recommendation = if (!quarantineWritable) {
+                    "Verfügbaren App-Speicher prüfen, damit Dateien sicher in die Quarantäne verschoben werden können."
+                } else null
+            )
+        )
+
+        // 9. Work profile isolation check
         val userManager = context.getSystemService(UserManager::class.java)
         val profileCount = userManager?.userProfiles?.size ?: 1
         checks.add(
@@ -113,7 +238,7 @@ class DiagnosticsEngine(
             )
         )
 
-        // 7. Live Safety Guardrail Self-Test
+        // 10. Live Safety Guardrail Self-Test
         val unsafePmBlocked = ShellCommandValidator.validateRawCommand("pm clear com.whatsapp") is
             ShellCommandValidator.ValidationResult.Denied
         val safePmAllowed = ShellCommandValidator.validateRawCommand("pm clear --cache-only com.example.demo") is
@@ -135,4 +260,6 @@ class DiagnosticsEngine(
 
         return checks
     }
+
+    fun formatReportText(checks: List<DiagnosticCheck>): String = Companion.formatReportText(checks)
 }
