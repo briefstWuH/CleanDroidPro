@@ -9,6 +9,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import de.cleandroid.pro.MainActivity
 
 /**
@@ -39,23 +40,30 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
 
     private val processRunnable = Runnable { processCurrentWindow() }
 
+    private val sessionStartListener: () -> Unit = {
+        handler.post { processCurrentWindow() }
+    }
+
     private val watchdogRunnable = Runnable {
         val session = AccessibilityCacheAutomationBus.activeSession.value ?: return@Runnable
         val pkg = session.currentPackage ?: return@Runnable
         if (session.planId == activePlanId && pkg == activePackageName) {
+            AccessibilityCacheAutomationBus.appendDiagnostic(collectSanitizedWatchdogDiagnostic())
             advanceAfterOutcome(pkg, AccessibilityCacheAutomationBus.PackageOutcome.FAILED)
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        AccessibilityCacheAutomationBus.registerSessionStartListener(sessionStartListener)
         AccessibilityCacheAutomationBus.setServiceConnected(true)
+        if (AccessibilityCacheAutomationBus.activeSession.value != null) {
+            handler.post { processCurrentWindow() }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (AccessibilityCacheAutomationBus.activeSession.value == null) return
-        val root = rootInActiveWindow ?: return
-        if (root.packageName?.toString() != SETTINGS_PACKAGE) return
         scheduleProcess(EVENT_DEBOUNCE_MS)
     }
 
@@ -66,6 +74,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        AccessibilityCacheAutomationBus.unregisterSessionStartListener(sessionStartListener)
         cancelAllCallbacks()
         resetPerAppState()
         AccessibilityCacheAutomationBus.setServiceConnected(false)
@@ -73,6 +82,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        AccessibilityCacheAutomationBus.unregisterSessionStartListener(sessionStartListener)
         cancelAllCallbacks()
         resetPerAppState()
         AccessibilityCacheAutomationBus.setServiceConnected(false)
@@ -129,11 +139,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             beginAppWatchdog()
         }
 
-        val root = rootInActiveWindow ?: run {
-            scheduleProcess(RETRY_POLL_MS)
-            return
-        }
-        if (root.packageName?.toString() != SETTINGS_PACKAGE) {
+        val root = findSettingsRootWindow() ?: run {
             scheduleProcess(RETRY_POLL_MS)
             return
         }
@@ -161,6 +167,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                 if (storageRowId != null) {
                     val clicked = nodeMap[storageRowId]?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
                     if (clicked) {
+                        AccessibilityCacheAutomationBus.appendDiagnostic("AUTO-STEP ($currentPkg): Speicher & Cache angetippt")
                         step = Step.WAIT_STORAGE_SCREEN
                         storageScreenEnteredAtMs = now
                         scheduleProcess(SHORT_POLL_MS)
@@ -180,9 +187,11 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                 when (val match = CacheClearAccessibilityMatcher.findClearCacheButton(snapshots)) {
                     is ClearCacheMatch.Clickable -> {
                         val target = nodeMap[match.targetNodeId]
-                        if (target != null && target.isEnabled && target.isClickable &&
+                        if (target != null && target.isEnabled &&
+                            (target.isClickable || target.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }) &&
                             target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                         ) {
+                            AccessibilityCacheAutomationBus.appendDiagnostic("AUTO-STEP ($currentPkg): Cache leeren angetippt")
                             step = Step.VERIFY_CLEARED
                             clickedClearAtMs = now
                             scheduleProcess(SHORT_POLL_MS)
@@ -289,6 +298,43 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
         }, RETURN_CHECK_DELAY_MS)
     }
 
+    private fun findSettingsRootWindow(): AccessibilityNodeInfo? {
+        val activeRoot = rootInActiveWindow
+        if (activeRoot?.packageName?.toString() == SETTINGS_PACKAGE) {
+            return activeRoot
+        }
+        val appWindows = runCatching { windows }.getOrNull().orEmpty()
+        for (window in appWindows) {
+            if (window.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                val winRoot = runCatching { window.root }.getOrNull() ?: continue
+                if (winRoot.packageName?.toString() == SETTINGS_PACKAGE) {
+                    return winRoot
+                }
+            }
+        }
+        return null
+    }
+
+    private fun collectSanitizedWatchdogDiagnostic(): String {
+        val activePkg = rootInActiveWindow?.packageName?.toString() ?: "null"
+        val settingsRoot = findSettingsRootWindow()
+            ?: return "AUTO-TIMEOUT ($activePackageName): step=${step.name}, activePkg=$activePkg, settingsWindow=none"
+        val (snapshots, _) = captureTree(settingsRoot)
+        val screenType = CacheClearAccessibilityMatcher.classifyScreen(snapshots)
+        val sampleLabels = snapshots
+            .asSequence()
+            .filter { it.isClickable }
+            .mapNotNull { snap ->
+                val label = (snap.text.ifBlank { snap.contentDescription }).trim()
+                    .replace(Regex("\\s+"), " ")
+                if (label.isEmpty()) null else label.take(32)
+            }
+            .distinct()
+            .take(8)
+            .joinToString(" | ")
+        return "AUTO-TIMEOUT ($activePackageName): step=${step.name}, activePkg=$activePkg, screen=${screenType.name}, clickables=[$sampleLabels]"
+    }
+
     private fun captureTree(
         root: AccessibilityNodeInfo
     ): Pair<List<UiNodeSnapshot>, Map<Int, AccessibilityNodeInfo>> {
@@ -303,6 +349,8 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             val text = node.text?.toString().orEmpty()
             val desc = node.contentDescription?.toString().orEmpty()
             val viewId = node.viewIdResourceName.orEmpty()
+            val isNodeClickable = node.isClickable ||
+                node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
             rawNodes.add(
                 TempCapturedNode(
                     id = id,
@@ -310,7 +358,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                     text = text,
                     contentDescription = desc,
                     viewIdResourceName = viewId,
-                    isClickable = node.isClickable,
+                    isClickable = isNodeClickable,
                     isEnabled = node.isEnabled
                 )
             )

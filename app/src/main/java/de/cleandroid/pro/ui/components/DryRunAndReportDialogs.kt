@@ -77,6 +77,7 @@ fun DryRunReviewDialog(
     onConfirm: () -> Unit
 ) {
     var showSkipped by remember(plan.planId) { mutableStateOf(false) }
+    val context = LocalContext.current
     val selectedActions = remember(plan.actions) { plan.actions.filter { it.selected } }
     val selectedCount = selectedActions.size
     val hasSelectedActions = selectedCount > 0
@@ -131,23 +132,42 @@ fun DryRunReviewDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = EmeraldSafe
                     )
-                } else if (hasExternalCacheActions) {
-                    Text(
-                        text = "Android 15+ Hybrid: Shizuku leert zuerst den externen App-Cache (/Android/data/…/cache) und öffnet bei Bedarf danach die Android App-Info für den internen Cache.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AmberReview
-                    )
-                } else if (hasFallbackActions) {
-                    val android15ShizukuFallback = shizukuCapabilities.probed && !shizukuCapabilities.cacheOnlySupported
-                    Text(
-                        text = if (android15ShizukuFallback) {
-                            "Android 15+ Hinweis: Einzelne interne App-Caches werden über die Android App-Info geleert."
-                        } else {
-                            "Hinweis: Ohne aktives Shizuku werden App-Caches im Anschluss über den geführten nativen Android-Dialog angeboten."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AmberReview
-                    )
+                } else if (hasFallbackActions || hasExternalCacheActions) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(AmberReview.copy(alpha = 0.10f), RoundedCornerShape(8.dp))
+                            .border(1.dp, AmberReview.copy(alpha = 0.40f), RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Auto-Cache-Assistent (Bedienungshilfe) ist aktuell AUS – Android öffnet sonst nur ‚App-Info‘ und klickt nicht automatisch auf ‚Speicher & Cache‘ → ‚Cache leeren‘.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AmberReview
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                PermissionHelper.launchIntentSafely(
+                                    context,
+                                    PermissionHelper.createAccessibilitySettingsIntent()
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Bedienungshilfe öffnen")
+                        }
+                        TextButton(
+                            onClick = {
+                                PermissionHelper.launchIntentSafely(
+                                    context,
+                                    PermissionHelper.createNativeAppDetailsIntent(context.packageName)
+                                )
+                            }
+                        ) {
+                            Text("Eingeschränkte Einstellungen (⋮)", color = SkyAccent)
+                        }
+                    }
                 }
 
                 HorizontalDivider(color = DialogBorderColor)
@@ -313,7 +333,7 @@ fun DryRunReviewDialog(
         confirmButton = {
             val confirmLabel = when {
                 hasAutoAssistedActions -> "Automatisch leeren"
-                allSelectedAreNativeFallback && selectedCount == 1 -> "Android-App-Info öffnen"
+                allSelectedAreNativeFallback && selectedCount == 1 -> "App-Info manuell öffnen"
                 allSelectedAreNativeFallback -> "Fallback-Assistent starten"
                 else -> "Sicher ausführen"
             }

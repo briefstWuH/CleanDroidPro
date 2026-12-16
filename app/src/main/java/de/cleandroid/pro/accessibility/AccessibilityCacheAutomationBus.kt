@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Thread-safe process-wide coordinator between CleanDroidViewModel and
@@ -25,7 +26,8 @@ object AccessibilityCacheAutomationBus {
         val currentIndex: Int = 0,
         val clearedPackages: List<String> = emptyList(),
         val alreadyEmptyPackages: List<String> = emptyList(),
-        val failedPackages: List<String> = emptyList()
+        val failedPackages: List<String> = emptyList(),
+        val diagnosticLogs: List<String> = emptyList()
     ) {
         val currentPackage: String?
             get() = packages.getOrNull(currentIndex)
@@ -37,10 +39,13 @@ object AccessibilityCacheAutomationBus {
         val clearedPackages: List<String>,
         val alreadyEmptyPackages: List<String>,
         val failedPackages: List<String>,
-        val abortedByUser: Boolean = false
+        val abortedByUser: Boolean = false,
+        val diagnosticLogs: List<String> = emptyList()
     )
 
+    private const val MAX_DIAGNOSTIC_LOGS = 20
     private val lock = Any()
+    private val sessionStartListeners = CopyOnWriteArrayList<() -> Unit>()
 
     private val _serviceConnected = MutableStateFlow(false)
     val serviceConnected: StateFlow<Boolean> = _serviceConnected.asStateFlow()
@@ -60,6 +65,28 @@ object AccessibilityCacheAutomationBus {
 
     fun isServiceConnected(): Boolean = _serviceConnected.value
 
+    fun registerSessionStartListener(listener: () -> Unit) {
+        if (!sessionStartListeners.contains(listener)) {
+            sessionStartListeners.add(listener)
+        }
+    }
+
+    fun unregisterSessionStartListener(listener: () -> Unit) {
+        sessionStartListeners.remove(listener)
+    }
+
+    fun appendDiagnostic(message: String) {
+        val trimmed = message.trim()
+        if (trimmed.isEmpty()) return
+        synchronized(lock) {
+            val session = _activeSession.value ?: return
+            if (session.diagnosticLogs.size >= MAX_DIAGNOSTIC_LOGS) return
+            _activeSession.value = session.copy(
+                diagnosticLogs = session.diagnosticLogs + trimmed
+            )
+        }
+    }
+
     fun startQueue(planId: String, packages: List<String>): Boolean {
         val cleanedPackages = packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (cleanedPackages.isEmpty()) return false
@@ -70,8 +97,11 @@ object AccessibilityCacheAutomationBus {
                 packages = cleanedPackages,
                 currentIndex = 0
             )
-            return true
         }
+        sessionStartListeners.forEach { listener ->
+            runCatching { listener.invoke() }
+        }
+        return true
     }
 
     /**
@@ -124,7 +154,8 @@ object AccessibilityCacheAutomationBus {
                     clearedPackages = updatedCleared,
                     alreadyEmptyPackages = updatedAlreadyEmpty,
                     failedPackages = updatedFailed,
-                    abortedByUser = false
+                    abortedByUser = false,
+                    diagnosticLogs = session.diagnosticLogs
                 )
             }
         }
@@ -148,7 +179,8 @@ object AccessibilityCacheAutomationBus {
                 clearedPackages = session.clearedPackages,
                 alreadyEmptyPackages = session.alreadyEmptyPackages,
                 failedPackages = session.failedPackages + remaining,
-                abortedByUser = abortedByUser
+                abortedByUser = abortedByUser,
+                diagnosticLogs = session.diagnosticLogs
             )
         }
         _completedResults.tryEmit(emittedResult)

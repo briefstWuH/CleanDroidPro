@@ -1061,6 +1061,7 @@ class CleanDroidViewModel(
         val totalCacheDelta = pending.baseReport.measuredCacheDeltaBytes + cacheDelta
 
         val autoLogs = buildList {
+            addAll(result.diagnosticLogs)
             result.clearedPackages.forEach { add("OK [Auto-Cache-Assistent]: $it") }
             result.alreadyEmptyPackages.forEach { add("OK [Bereits leer]: $it") }
             result.failedPackages.forEach { add("FALLBACK [Auto-Cache-Assistent]: $it") }

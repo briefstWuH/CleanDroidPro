@@ -118,4 +118,108 @@ class CacheClearAccessibilityMatcherTest {
         assertFalse(CacheClearAccessibilityMatcher.isComputingStorage(settledEmptyNodes))
         assertEquals(ClearCacheMatch.DisabledAlreadyEmpty, CacheClearAccessibilityMatcher.findClearCacheButton(settledEmptyNodes))
     }
+
+    @Test
+    fun `matches Android 16-18 Compose-merged nodes and rejects multi-line destructive buttons`() {
+        // Compose SpaPreference merges title + subtitle onto a single clickable node
+        val mergedAppInfoNodes = listOf(
+            UiNodeSnapshot(
+                id = 1,
+                text = "Mobile Datennutzung\n153 MB seit 3. Sept. genutzt",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = null,
+                subtreeTexts = listOf("Mobile Datennutzung\n153 MB seit 3. Sept. genutzt")
+            ),
+            UiNodeSnapshot(
+                id = 2,
+                text = "Speicher & Cache\n1,24 GB interner Speicher belegt",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = null,
+                subtreeTexts = listOf("Speicher & Cache\n1,24 GB interner Speicher belegt")
+            ),
+            UiNodeSnapshot(
+                id = 3,
+                text = "Speicher & Cache\n120 MB App-Daten und Cache",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = null,
+                subtreeTexts = listOf("Speicher & Cache\n120 MB App-Daten und Cache")
+            )
+        )
+
+        assertEquals(2, CacheClearAccessibilityMatcher.findStorageAndCacheRow(mergedAppInfoNodes))
+        assertEquals(
+            3,
+            CacheClearAccessibilityMatcher.findStorageAndCacheRow(listOf(mergedAppInfoNodes[0], mergedAppInfoNodes[2]))
+        )
+
+        // Two-line Expressive pill button "Cache\nleeren"
+        val twoLineClearButtons = listOf(
+            UiNodeSnapshot(
+                id = 10,
+                text = "Speicherinhalt\nlöschen",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = null,
+                subtreeTexts = listOf("Speicherinhalt\nlöschen")
+            ),
+            UiNodeSnapshot(
+                id = 11,
+                text = "Speicherplatz\nverwalten",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = null,
+                subtreeTexts = listOf("Speicherplatz\nverwalten")
+            ),
+            UiNodeSnapshot(
+                id = 12,
+                text = "Cache\nleeren",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = null,
+                subtreeTexts = listOf("Cache\nleeren")
+            )
+        )
+        assertEquals(
+            ClearCacheMatch.Clickable(12),
+            CacheClearAccessibilityMatcher.findClearCacheButton(twoLineClearButtons)
+        )
+        // Destructive two-line buttons alone must never match either Step 1 or Step 2
+        assertNull(CacheClearAccessibilityMatcher.findStorageAndCacheRow(twoLineClearButtons.take(2)))
+        assertEquals(
+            ClearCacheMatch.NotFound,
+            CacheClearAccessibilityMatcher.findClearCacheButton(twoLineClearButtons.take(2))
+        )
+
+        // Disabled Compose button often has isClickable=false and isEnabled=false with no clickable ancestor
+        val disabledComposeButton = listOf(
+            UiNodeSnapshot(
+                id = 20,
+                text = "Cache leeren",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = false,
+                parentId = null
+            )
+        )
+        assertEquals(
+            ClearCacheMatch.DisabledAlreadyEmpty,
+            CacheClearAccessibilityMatcher.findClearCacheButton(disabledComposeButton)
+        )
+    }
 }

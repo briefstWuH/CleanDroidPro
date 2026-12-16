@@ -69,8 +69,8 @@ object CacheClearAccessibilityMatcher {
         "archiv",
         "archive",
         "inhalt",
-        "daten",
-        "data"
+        "datennutzung",
+        "data usage"
     )
 
     private val CLEAR_CACHE_FORBIDDEN_SUBSTRINGS = listOf(
@@ -101,6 +101,11 @@ object CacheClearAccessibilityMatcher {
     fun normalizeLabel(raw: String): String =
         raw.trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
 
+    private fun splitNormalizedLines(raw: String): List<String> =
+        raw.split('\n', '\r')
+            .map { normalizeLabel(it) }
+            .filter { it.isNotEmpty() }
+
     fun isComputingStorage(nodes: List<UiNodeSnapshot>): Boolean {
         return nodes.any { node ->
             val normText = normalizeLabel(node.text)
@@ -116,13 +121,20 @@ object CacheClearAccessibilityMatcher {
         val nodesById = nodes.associateBy { it.id }
 
         for (node in nodes) {
-            val matchesLabel = matchesAnyLabel(node, CLEAR_CACHE_LABELS)
-            if (!matchesLabel) continue
+            if (!matchesClearCacheLabel(node)) continue
             if (containsForbidden(node, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = false)) {
                 continue
             }
 
-            val clickableTarget = findNearestClickable(node, nodesById, maxHops = 3) ?: continue
+            val clickableTarget = findNearestClickable(node, nodesById, maxHops = 4)
+            if (clickableTarget == null) {
+                if (!node.isEnabled &&
+                    !containsForbidden(node, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = true)
+                ) {
+                    return ClearCacheMatch.DisabledAlreadyEmpty
+                }
+                continue
+            }
             if (containsForbidden(clickableTarget, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = true)) {
                 continue
             }
@@ -142,8 +154,8 @@ object CacheClearAccessibilityMatcher {
         if (findClearCacheButton(nodes) !is ClearCacheMatch.NotFound) return null
 
         val nodesById = nodes.associateBy { it.id }
-        return findStorageRowForLabelSet(nodes, nodesById, PREFERRED_STORAGE_ROW_LABELS)
-            ?: findStorageRowForLabelSet(nodes, nodesById, FALLBACK_STORAGE_ROW_LABELS)
+        return findStorageRowForLabelSet(nodes, nodesById, PREFERRED_STORAGE_ROW_LABELS, allowPrefix = true)
+            ?: findStorageRowForLabelSet(nodes, nodesById, FALLBACK_STORAGE_ROW_LABELS, allowPrefix = false)
     }
 
     fun classifyScreen(nodes: List<UiNodeSnapshot>): SettingsScreenType = when {
@@ -155,10 +167,11 @@ object CacheClearAccessibilityMatcher {
     private fun findStorageRowForLabelSet(
         nodes: List<UiNodeSnapshot>,
         nodesById: Map<Int, UiNodeSnapshot>,
-        labels: Set<String>
+        labels: Set<String>,
+        allowPrefix: Boolean
     ): Int? {
         for (node in nodes) {
-            if (!matchesAnyLabel(node, labels)) continue
+            if (!matchesStorageRowLabel(node, labels, allowPrefix)) continue
             if (containsForbidden(node, STORAGE_ROW_FORBIDDEN_SUBSTRINGS, includeSubtree = false)) {
                 continue
             }
@@ -174,11 +187,46 @@ object CacheClearAccessibilityMatcher {
         return null
     }
 
-    private fun matchesAnyLabel(node: UiNodeSnapshot, labels: Set<String>): Boolean {
-        val normText = normalizeLabel(node.text)
-        val normDesc = normalizeLabel(node.contentDescription)
-        return (normText.isNotEmpty() && normText in labels) ||
-            (normDesc.isNotEmpty() && normDesc in labels)
+    private fun matchesClearCacheLabel(node: UiNodeSnapshot): Boolean {
+        val fullText = normalizeLabel(node.text)
+        val fullDesc = normalizeLabel(node.contentDescription)
+        if ((fullText.isNotEmpty() && fullText in CLEAR_CACHE_LABELS) ||
+            (fullDesc.isNotEmpty() && fullDesc in CLEAR_CACHE_LABELS)
+        ) {
+            return true
+        }
+        return splitNormalizedLines(node.text).any { it in CLEAR_CACHE_LABELS } ||
+            splitNormalizedLines(node.contentDescription).any { it in CLEAR_CACHE_LABELS }
+    }
+
+    private fun matchesStorageRowLabel(
+        node: UiNodeSnapshot,
+        labels: Set<String>,
+        allowPrefix: Boolean
+    ): Boolean {
+        val candidates = buildList {
+            val fullText = normalizeLabel(node.text)
+            val fullDesc = normalizeLabel(node.contentDescription)
+            if (fullText.isNotEmpty()) add(fullText)
+            if (fullDesc.isNotEmpty() && fullDesc != fullText) add(fullDesc)
+            addAll(splitNormalizedLines(node.text))
+            addAll(splitNormalizedLines(node.contentDescription))
+        }
+        for (candidate in candidates) {
+            if (candidate in labels) return true
+            if (allowPrefix) {
+                for (label in labels) {
+                    if (candidate.startsWith("$label ") ||
+                        candidate.startsWith("$label,") ||
+                        candidate.startsWith("$label:") ||
+                        candidate.startsWith("$label·")
+                    ) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private fun findNearestClickable(

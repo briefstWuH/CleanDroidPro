@@ -98,4 +98,41 @@ class AccessibilityCacheAutomationBusTest {
         assertEquals(listOf("com.example.two", "com.example.three"), aborted.failedPackages)
         assertNull(AccessibilityCacheAutomationBus.activeSession.value)
     }
+
+    @Test
+    fun `notifies session start listener and preserves diagnostic breadcrumbs in AutomationResult`() = runTest {
+        var listenerFiredCount = 0
+        val listener: () -> Unit = { listenerFiredCount++ }
+        AccessibilityCacheAutomationBus.registerSessionStartListener(listener)
+        try {
+            AccessibilityCacheAutomationBus.setServiceConnected(true)
+            val resultDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+                AccessibilityCacheAutomationBus.completedResults.first()
+            }
+
+            assertTrue(AccessibilityCacheAutomationBus.startQueue("p3", listOf("com.example.settings")))
+            assertEquals(1, listenerFiredCount)
+
+            AccessibilityCacheAutomationBus.appendDiagnostic("AUTO-STEP (com.example.settings): Speicher & Cache angetippt")
+            AccessibilityCacheAutomationBus.appendDiagnostic("AUTO-STEP (com.example.settings): Cache leeren angetippt")
+
+            assertNull(
+                AccessibilityCacheAutomationBus.recordPackageOutcome(
+                    "com.example.settings",
+                    AccessibilityCacheAutomationBus.PackageOutcome.CLEARED
+                )
+            )
+
+            val result = resultDeferred.await()
+            assertEquals(
+                listOf(
+                    "AUTO-STEP (com.example.settings): Speicher & Cache angetippt",
+                    "AUTO-STEP (com.example.settings): Cache leeren angetippt"
+                ),
+                result.diagnosticLogs
+            )
+        } finally {
+            AccessibilityCacheAutomationBus.unregisterSessionStartListener(listener)
+        }
+    }
 }
