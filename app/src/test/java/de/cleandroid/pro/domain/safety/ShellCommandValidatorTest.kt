@@ -71,6 +71,11 @@ class ShellCommandValidatorTest {
         assertTrue(ShellCommandValidator.isProtectedPackage("de.cleandroid.pro"))
         assertTrue(ShellCommandValidator.isProtectedPackage("de.cleandroid.pro.debug"))
         assertTrue(ShellCommandValidator.isProtectedPackage(" com.android.systemui "))
+        assertTrue(ShellCommandValidator.isProtectedPackage("com.google.android.apps.nexuslauncher"))
+        assertTrue(ShellCommandValidator.isProtectedPackage("com.google.android.inputmethod.latin"))
+        assertTrue(ShellCommandValidator.isProtectedPackage("com.android.vending"))
+        assertTrue(ShellCommandValidator.isProtectedPackage("com.android.foo.auto_generated_rro_vendor__"))
+        assertTrue(ShellCommandValidator.isProtectedPackage("com.android.internal.systemui.navbar"))
         assertFalse(ShellCommandValidator.isProtectedPackage("com.spotify.music"))
         assertFalse(ShellCommandValidator.isProtectedPackage(""))
 

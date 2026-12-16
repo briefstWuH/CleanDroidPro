@@ -12,8 +12,10 @@ import de.cleandroid.pro.domain.model.ShizukuConnectionState
 import de.cleandroid.pro.domain.safety.FileSafetyGuard
 import de.cleandroid.pro.domain.safety.ShellCommandValidator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.io.File
 import java.io.IOException
 import java.nio.file.FileVisitResult
@@ -36,6 +38,8 @@ interface CacheCleanerGateway {
         false to "Nicht unterstützt"
 
     fun measureAppCaches(packages: Collection<String>): Map<String, Long> = emptyMap()
+
+    fun isCacheOnlyKnownBlocked(): Boolean = false
 }
 
 interface StorageMeter {
@@ -71,14 +75,33 @@ class CleaningOrchestrator(
         val actions = mutableListOf<DryRunAction>()
         val skipped = mutableListOf<DryRunAction>()
         val shizukuReady = cacheGateway.currentShizukuState() == ShizukuConnectionState.CONNECTED_READY
+        val cacheOnlyBlocked = shizukuReady && cacheGateway.isCacheOnlyKnownBlocked()
         val managedPackages = apps.filter { it.isWorkProfileOrManaged }.map { it.packageName }.toSet()
         val effectiveExcludedPackages = excludedPackages + apps.filter { it.isExcluded }.map { it.packageName }
 
         if (includeAppCaches) {
-            for (app in apps) {
-                if (app.cacheBytes <= 0L) continue
-                // Without Shizuku, avoid flooding One-Click with hundreds of system or tiny-cache fallback prompts.
-                if (!shizukuReady && (app.isSystemApp || app.cacheBytes < ONE_CLICK_FALLBACK_MIN_CACHE_BYTES)) {
+            val sortedCacheApps = apps
+                .asSequence()
+                .filter { it.cacheBytes > 0L }
+                .sortedByDescending { it.cacheBytes }
+            for (app in sortedCacheApps) {
+                // One-Click never targets system apps or tiny (<1 MB) caches to avoid system/IPC overload.
+                if (app.isSystemApp || app.cacheBytes < ONE_CLICK_FALLBACK_MIN_CACHE_BYTES) {
+                    skipped.add(
+                        DryRunAction(
+                            actionId = UUID.randomUUID().toString(),
+                            targetLabel = app.appName,
+                            targetPathOrPackage = app.packageName,
+                            category = ScanCategory.APP_CACHE,
+                            estimatedBytes = app.cacheBytes,
+                            method = CleaningMethod.SKIPPED_PROTECTED,
+                            skipReason = if (app.isSystemApp) {
+                                "System-App im One-Click geschützt (einzeln im Apps-Tab prüfbar)."
+                            } else {
+                                "Kleiner Cache (< 1 MB) im One-Click übersprungen."
+                            }
+                        )
+                    )
                     continue
                 }
                 planAppCacheAction(
@@ -86,6 +109,7 @@ class CleaningOrchestrator(
                     excludedPackages = effectiveExcludedPackages,
                     managedPackages = managedPackages,
                     shizukuReady = shizukuReady,
+                    cacheOnlyBlocked = cacheOnlyBlocked,
                     actions = actions,
                     skipped = skipped
                 )
@@ -167,6 +191,7 @@ class CleaningOrchestrator(
         val actions = mutableListOf<DryRunAction>()
         val skipped = mutableListOf<DryRunAction>()
         val shizukuReady = cacheGateway.currentShizukuState() == ShizukuConnectionState.CONNECTED_READY
+        val cacheOnlyBlocked = shizukuReady && cacheGateway.isCacheOnlyKnownBlocked()
         val managedPackages = apps.filter { it.isWorkProfileOrManaged }.map { it.packageName }.toSet()
         val effectiveExcludedPackages = excludedPackages + apps.filter { it.isExcluded }.map { it.packageName }
 
@@ -205,6 +230,7 @@ class CleaningOrchestrator(
                 excludedPackages = effectiveExcludedPackages,
                 managedPackages = managedPackages,
                 shizukuReady = shizukuReady,
+                cacheOnlyBlocked = cacheOnlyBlocked,
                 actions = actions,
                 skipped = skipped
             )
@@ -429,6 +455,9 @@ class CleaningOrchestrator(
             emptyMap()
         }
 
+        var consecutiveShizukuFailures = 0
+        var shizukuCircuitBroken = false
+
         for ((index, action) in plan.actions.withIndex()) {
             coroutineContext.ensureActive()
             onStepProgress?.invoke(index, total, action.targetLabel)
@@ -440,18 +469,34 @@ class CleaningOrchestrator(
 
             when (action.method) {
                 CleaningMethod.SHIZUKU_CACHE_ONLY -> {
-                    val (ok, output) = cacheGateway.clearAppCacheOnly(
-                        packageName = action.targetPathOrPackage,
-                        excludedPackages = excludedPackages,
-                        managedProfilePackages = managedProfilePackages
-                    )
-                    if (ok) {
-                        succeeded++
-                        logs.add("OK [Shizuku --cache-only]: ${action.targetPathOrPackage} ($output)")
-                    } else {
+                    if (shizukuCircuitBroken) {
                         failed++
                         fallbackPackages.add(action.targetPathOrPackage)
-                        logs.add("FALLBACK: ${action.targetPathOrPackage} -> $output")
+                        logs.add("FALLBACK [Schutzabbruch aktiv]: ${action.targetPathOrPackage}")
+                    } else {
+                        val (ok, output) = cacheGateway.clearAppCacheOnly(
+                            packageName = action.targetPathOrPackage,
+                            excludedPackages = excludedPackages,
+                            managedProfilePackages = managedProfilePackages
+                        )
+                        if (ok) {
+                            consecutiveShizukuFailures = 0
+                            succeeded++
+                            logs.add("OK [Shizuku --cache-only]: ${action.targetPathOrPackage} ($output)")
+                        } else {
+                            consecutiveShizukuFailures++
+                            failed++
+                            fallbackPackages.add(action.targetPathOrPackage)
+                            logs.add("FALLBACK: ${action.targetPathOrPackage} -> $output")
+                            val immediateBreak = output.contains("TIMEOUT", ignoreCase = true) ||
+                                output.contains("INTERNAL_DELETE_CACHE_FILES", ignoreCase = true) ||
+                                output.contains("Binder-Fehler", ignoreCase = true)
+                            if (immediateBreak || consecutiveShizukuFailures >= SHIZUKU_CIRCUIT_BREAKER_THRESHOLD) {
+                                shizukuCircuitBroken = true
+                                logs.add("SCHUTZABBRUCH [Shizuku]: '--cache-only' nicht verfügbar/Timeout – restliche Apps auf nativen Fallback umgestellt")
+                            }
+                        }
+                        delay(SHIZUKU_PACING_DELAY_MS)
                     }
                 }
 
@@ -570,6 +615,10 @@ class CleaningOrchestrator(
                     logs.add("ÜBERSPRUNGEN: ${action.targetPathOrPackage}")
                 }
             }
+
+            if (index % 20 == 19) {
+                yield()
+            }
         }
 
         val afterCacheSizes = if (shouldMeasureCaches) {
@@ -614,6 +663,7 @@ class CleaningOrchestrator(
         excludedPackages: Set<String>,
         managedPackages: Set<String>,
         shizukuReady: Boolean,
+        cacheOnlyBlocked: Boolean,
         actions: MutableList<DryRunAction>,
         skipped: MutableList<DryRunAction>
     ) {
@@ -652,7 +702,7 @@ class CleaningOrchestrator(
                 )
             }
             is ShellCommandValidator.ValidationResult.Allowed -> {
-                if (shizukuReady) {
+                if (shizukuReady && !cacheOnlyBlocked) {
                     actions.add(
                         DryRunAction(
                             actionId = UUID.randomUUID().toString(),
@@ -673,7 +723,11 @@ class CleaningOrchestrator(
                             category = ScanCategory.APP_CACHE,
                             estimatedBytes = app.cacheBytes,
                             method = CleaningMethod.NATIVE_ANDROID_FALLBACK,
-                            skipReason = "Shizuku nicht aktiv – nativer Android-Dialog als Fallback."
+                            skipReason = if (shizukuReady && cacheOnlyBlocked) {
+                                "Android 15+ UID 2000 blockiert '--cache-only' – nutze 'pm trim-caches' oder den nativen Android-Dialog."
+                            } else {
+                                "Shizuku nicht aktiv – nativer Android-Dialog als Fallback."
+                            }
                         )
                     )
                 }
@@ -781,6 +835,8 @@ class CleaningOrchestrator(
 
     private companion object {
         const val ONE_CLICK_FALLBACK_MIN_CACHE_BYTES = 1_048_576L
+        const val SHIZUKU_CIRCUIT_BREAKER_THRESHOLD = 2
+        const val SHIZUKU_PACING_DELAY_MS = 120L
 
         val PROTECTED_SYSTEM_PREFIXES = listOf(
             "/system",

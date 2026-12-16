@@ -26,6 +26,7 @@ import de.cleandroid.pro.util.PermissionHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -210,8 +211,9 @@ class StorageScannerEngine(private val context: Context) {
         val installedApps = pm.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0L))
         val results = ArrayList<AppStorageInfo>(installedApps.size)
 
-        for (appInfo in installedApps) {
+        installedApps.forEachIndexed { index, appInfo ->
             coroutineContext.ensureActive()
+            if (index % 25 == 24) yield()
             val pkg = appInfo.packageName
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             val appUser = runCatching { UserHandle.getUserHandleForUid(appInfo.uid) }.getOrNull()
@@ -356,8 +358,11 @@ internal object ScannerAggregationHelper {
         return isProfileOwner || isDeviceOwner || (hasManagedProfile && isDifferentUserHandle)
     }
 
+    private const val ONE_CLICK_MIN_APP_CACHE_BYTES = 1_048_576L
+
     fun calculateSafeCacheBytes(apps: List<AppStorageInfo>): Long =
-        apps.filter { it.cacheCleanable }.sumOf { it.cacheBytes }
+        apps.filter { !it.isSystemApp && it.cacheCleanable && it.cacheBytes >= ONE_CLICK_MIN_APP_CACHE_BYTES }
+            .sumOf { it.cacheBytes }
 
     /**
      * Symlink-safe iterative directory size calculation with coroutine cancellation and depth cap.
@@ -739,6 +744,7 @@ internal object ScannerAggregationHelper {
 
         val stack = ArrayDeque<File>()
         stack.add(root)
+        var visitedFilesCount = 0
 
         while (stack.isNotEmpty()) {
             coroutineContext.ensureActive()
@@ -790,6 +796,7 @@ internal object ScannerAggregationHelper {
                 }
 
                 if (!child.isFile) continue
+                if (++visitedFilesCount % 100 == 0) yield()
 
                 val size = child.length().coerceAtLeast(0L)
                 val mtime = child.lastModified()

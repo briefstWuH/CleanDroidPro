@@ -109,6 +109,9 @@ class ShizukuBridge(private val context: Context) {
     @Volatile
     private var activeUserServiceArgs: Shizuku.UserServiceArgs? = null
 
+    @Volatile
+    private var cachedCacheOnlySupported: Boolean? = null
+
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         refreshConnectionState()
     }
@@ -118,6 +121,7 @@ class ShizukuBridge(private val context: Context) {
             boundService = null
             activeConnection = null
             activeUserServiceArgs = null
+            cachedCacheOnlySupported = null
         }
         refreshConnectionState()
     }
@@ -237,10 +241,24 @@ class ShizukuBridge(private val context: Context) {
         executeOnBoundService { service -> service.trimSystemCaches(targetBytes) }
     }
 
+    fun isCacheOnlyKnownBlocked(): Boolean = cachedCacheOnlySupported == false
+
     suspend fun runDiagnosticProbe(): ShizukuExecutionResult = withContext(Dispatchers.IO) {
-        executeOnBoundService(unavailableOutput = "Shizuku-Dienst nicht aktiv.") { service ->
+        val result = executeOnBoundService(unavailableOutput = "Shizuku-Dienst nicht aktiv.") { service ->
             service.runDiagnosticProbe()
         }
+        if (result.success) {
+            cachedCacheOnlySupported = when {
+                result.output.contains("CACHE_ONLY_FLAG=false", ignoreCase = true) -> false
+                result.output.contains("CACHE_ONLY_FLAG=true", ignoreCase = true) -> true
+                else -> cachedCacheOnlySupported
+            }
+        } else if (result.exitCode == 124 ||
+            result.output.contains("INTERNAL_DELETE_CACHE_FILES", ignoreCase = true)
+        ) {
+            cachedCacheOnlySupported = false
+        }
+        result
     }
 
     fun unbindService() {
@@ -252,6 +270,7 @@ class ShizukuBridge(private val context: Context) {
             boundService = null
             activeConnection = null
             activeUserServiceArgs = null
+            cachedCacheOnlySupported = null
         }
         if (args != null && conn != null) {
             runCatching {

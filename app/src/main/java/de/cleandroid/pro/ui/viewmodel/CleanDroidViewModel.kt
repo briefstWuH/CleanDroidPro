@@ -41,6 +41,7 @@ import de.cleandroid.pro.widget.WidgetSnapshotStore
 import de.cleandroid.pro.worker.ScheduledCleanWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -181,6 +182,8 @@ class CleanDroidViewModel(
 
     private var pendingTriggerSource: String = TRIGGER_MANUAL_ONE_CLICK
     private var pendingMediaTrashContinuation: PendingMediaTrashContinuation? = null
+    private var activeScanJob: Job? = null
+    private var activeCleanJob: Job? = null
 
     private val orchestrator = CleaningOrchestrator(
         cacheGateway = object : CacheCleanerGateway {
@@ -202,6 +205,8 @@ class CleanDroidViewModel(
 
             override fun measureAppCaches(packages: Collection<String>): Map<String, Long> =
                 app.scannerEngine.measureAppCaches(packages)
+
+            override fun isCacheOnlyKnownBlocked(): Boolean = app.shizukuBridge.isCacheOnlyKnownBlocked()
         },
         storageMeter = object : StorageMeter {
             override fun availableBytes(): Long = app.scannerEngine.measureAvailableDataBytes()
@@ -222,12 +227,36 @@ class CleanDroidViewModel(
     }
 
     fun startFullScan() {
-        launchFullScan(clearStatusMessage = true)
+        launchFullScan(clearStatusMessage = true, includeDuplicates = true)
     }
 
-    private fun launchFullScan(clearStatusMessage: Boolean) {
+    fun cancelActiveOperation() {
+        val cancelledScan = activeScanJob?.isActive == true
+        val cancelledClean = activeCleanJob?.isActive == true
+        activeScanJob?.cancel()
+        activeCleanJob?.cancel()
+        activeScanJob = null
+        activeCleanJob = null
+        if (cancelledScan || cancelledClean) {
+            pendingMediaTrashContinuation = null
+            _uiState.update {
+                it.copy(
+                    isScanning = false,
+                    isCleaning = false,
+                    cleaningProgressFraction = 0f,
+                    cleaningStatusText = "",
+                    pendingMediaTrashUris = emptyList(),
+                    pendingMediaTrashPaths = emptySet(),
+                    statusMessage = "Vorgang abgebrochen."
+                )
+            }
+        }
+    }
+
+    private fun launchFullScan(clearStatusMessage: Boolean, includeDuplicates: Boolean = true) {
         if (_uiState.value.isScanning) return
-        viewModelScope.launch {
+        val previousScan = _uiState.value.scanResult
+        activeScanJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isScanning = true,
@@ -240,19 +269,52 @@ class CleanDroidViewModel(
                 val excludedPkgs = currentExclusions.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
                 val excludedPaths = currentExclusions.filter { it.ruleType == "PATH" }.map { it.targetValue }.toSet()
                 val currentSettings = app.settingsRepository.currentSettings()
+                var lastProgressMs = 0L
+                var lastPhase = ""
 
-                val result = app.scannerEngine.runFullScan(
+                val rawResult = app.scannerEngine.runFullScan(
                     excludedPackages = excludedPkgs,
                     excludedPaths = excludedPaths,
                     largeFileThresholdBytes = currentSettings.largeFileThresholdMb * 1024L * 1024L,
                     oldApkDaysThreshold = currentSettings.oldApkDaysThreshold,
                     excludeWorkProfile = currentSettings.excludeWorkProfileByDefault,
                     tempFileMinAgeHours = currentSettings.tempFileMinAgeHours,
-                    includeDuplicates = true,
+                    includeDuplicates = includeDuplicates,
                     onProgress = { progress ->
-                        _uiState.update { it.copy(scanProgress = progress) }
+                        val nowMs = System.currentTimeMillis()
+                        val isMilestone = progress.phase != lastPhase ||
+                            progress.progressFraction <= 0.05f ||
+                            progress.progressFraction >= 0.99f
+                        if (isMilestone || (nowMs - lastProgressMs) >= PROGRESS_THROTTLE_MS) {
+                            lastProgressMs = nowMs
+                            lastPhase = progress.phase
+                            _uiState.update { it.copy(scanProgress = progress) }
+                        }
                     }
                 )
+
+                val result = if (!includeDuplicates && previousScan != null && previousScan.duplicateGroups.isNotEmpty()) {
+                    val retainedDuplicates = withContext(Dispatchers.IO) {
+                        previousScan.duplicateGroups.mapNotNull { group ->
+                            val existingFiles = group.files.filter { item ->
+                                !FileSafetyGuard.isPathExcluded(item.path, excludedPaths) && File(item.path).exists()
+                            }
+                            if (existingFiles.size > 1) group.copy(files = existingFiles) else null
+                        }
+                    }
+                    val updatedReviewBytes = ScannerAggregationHelper.calculateReviewableBytes(
+                        scannedFiles = rawResult.files,
+                        duplicates = retainedDuplicates,
+                        messengerGroups = rawResult.messengerGroups
+                    )
+                    rawResult.copy(
+                        duplicateGroups = retainedDuplicates,
+                        storageOverview = rawResult.storageOverview.copy(reviewableBytes = updatedReviewBytes)
+                    )
+                } else {
+                    rawResult
+                }
+
                 _uiState.update { it.copy(scanResult = result) }
                 persistSnapshotsAndRefreshWidget(
                     scanResult = result,
@@ -266,6 +328,9 @@ class CleanDroidViewModel(
                     it.copy(statusMessage = "Speicheranalyse fehlgeschlagen: ${e.message ?: e::class.simpleName}")
                 }
             } finally {
+                if (activeScanJob === coroutineContext[Job]) {
+                    activeScanJob = null
+                }
                 _uiState.update { it.copy(isScanning = false) }
             }
         }
@@ -346,7 +411,13 @@ class CleanDroidViewModel(
             try {
                 val plan = withContext(Dispatchers.Default) {
                     val safeCacheBytes = scan?.apps?.let { ScannerAggregationHelper.calculateSafeCacheBytes(it) } ?: 0L
-                    val targetBytes = maxOf(MIN_BULK_TRIM_BYTES, safeCacheBytes * 2L)
+                    val availableBytes = app.scannerEngine.measureAvailableDataBytes()
+                    val totalBytes = app.scannerEngine.measureTotalDataBytes()
+                    val reclaimBudget = safeCacheBytes.coerceIn(MIN_TRIM_RECLAIM_BUDGET_BYTES, MAX_TRIM_RECLAIM_BUDGET_BYTES)
+                    val maxDesiredFree = (totalBytes - MIN_TRIM_RECLAIM_BUDGET_BYTES).coerceAtLeast(MIN_BULK_TRIM_BYTES)
+                    val targetBytes = (availableBytes + reclaimBudget)
+                        .coerceAtMost(maxDesiredFree)
+                        .coerceAtLeast(MIN_BULK_TRIM_BYTES)
                     orchestrator.buildBulkTrimCachesDryRunPlan(targetBytes)
                 }
                 pendingTriggerSource = TRIGGER_BULK_TRIM_CACHES
@@ -459,7 +530,7 @@ class CleanDroidViewModel(
         val triggerSource = pendingTriggerSource
         val scan = _uiState.value.scanResult
 
-        viewModelScope.launch {
+        activeCleanJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     pendingDryRunPlan = null,
@@ -471,6 +542,20 @@ class CleanDroidViewModel(
             }
 
             var waitingForMediaTrash = false
+            var lastCleanProgressMs = 0L
+            val publishStepProgress: (Int, Int, String) -> Unit = { done, total, label ->
+                val nowMs = System.currentTimeMillis()
+                if (done == 0 || done >= total - 1 || (nowMs - lastCleanProgressMs) >= PROGRESS_THROTTLE_MS) {
+                    lastCleanProgressMs = nowMs
+                    val fraction = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+                    _uiState.update {
+                        it.copy(
+                            cleaningStatusText = "Bereinige ($done/$total): $label",
+                            cleaningProgressFraction = fraction
+                        )
+                    }
+                }
+            }
             try {
                 val rules = app.database.exclusionDao().getAllRulesSnapshot()
                 val excludedPkgs = rules.filter { it.ruleType == "PACKAGE" }.map { it.targetValue }.toSet()
@@ -534,15 +619,7 @@ class CleanDroidViewModel(
                                     oldApkAgeMillis = oldApkAgeMillis,
                                     tempFileMinAgeMillis = tempFileMinAgeMillis,
                                     useQuarantineForManual = true,
-                                    onStepProgress = { done, total, label ->
-                                        val fraction = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
-                                        _uiState.update {
-                                            it.copy(
-                                                cleaningStatusText = "Bereinige ($done/$total): $label",
-                                                cleaningProgressFraction = fraction
-                                            )
-                                        }
-                                    }
+                                    onStepProgress = publishStepProgress
                                 )
                             } else {
                                 null
@@ -579,15 +656,7 @@ class CleanDroidViewModel(
                     oldApkAgeMillis = oldApkAgeMillis,
                     tempFileMinAgeMillis = tempFileMinAgeMillis,
                     useQuarantineForManual = useQuarantineForManual,
-                    onStepProgress = { done, total, label ->
-                        val fraction = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
-                        _uiState.update {
-                            it.copy(
-                                cleaningStatusText = "Bereinige ($done/$total): $label",
-                                cleaningProgressFraction = fraction
-                            )
-                        }
-                    }
+                    onStepProgress = publishStepProgress
                 )
 
                 finalizeCleaningExecution(
@@ -609,6 +678,9 @@ class CleanDroidViewModel(
                     )
                 }
             } finally {
+                if (activeCleanJob === coroutineContext[Job]) {
+                    activeCleanJob = null
+                }
                 if (!waitingForMediaTrash) {
                     _uiState.update {
                         it.copy(
@@ -646,7 +718,7 @@ class CleanDroidViewModel(
             return
         }
 
-        viewModelScope.launch {
+        activeCleanJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isCleaning = true,
@@ -720,6 +792,9 @@ class CleanDroidViewModel(
                     it.copy(statusMessage = "Abschluss nach System-Papierkorb fehlgeschlagen: ${e.message ?: e::class.simpleName}")
                 }
             } finally {
+                if (activeCleanJob === coroutineContext[Job]) {
+                    activeCleanJob = null
+                }
                 _uiState.update {
                     it.copy(
                         isCleaning = false,
@@ -772,7 +847,7 @@ class CleanDroidViewModel(
                 statusMessage = report.summary
             )
         }
-        launchFullScan(clearStatusMessage = false)
+        launchFullScan(clearStatusMessage = false, includeDuplicates = false)
     }
 
     fun restoreQuarantineItem(item: QuarantineItemEntity) {
@@ -1216,7 +1291,10 @@ class CleanDroidViewModel(
         const val APP_SNAPSHOT_RETENTION_MILLIS = 30L * DAY_MILLIS
         const val RECENT_STORAGE_SNAPSHOT_LIMIT = 30
         const val TOP_APP_SNAPSHOT_LIMIT = 30
-        const val MIN_BULK_TRIM_BYTES = 2L * 1024L * 1024L * 1024L
+        const val PROGRESS_THROTTLE_MS = 150L
+        const val MIN_BULK_TRIM_BYTES = 1024L * 1024L * 1024L
+        const val MIN_TRIM_RECLAIM_BUDGET_BYTES = 512L * 1024L * 1024L
+        const val MAX_TRIM_RECLAIM_BUDGET_BYTES = 4L * 1024L * 1024L * 1024L
 
         const val TRIGGER_MANUAL_ONE_CLICK = "MANUAL_ONE_CLICK"
         const val TRIGGER_SELECTIVE_APP = "SELECTIVE_APP"

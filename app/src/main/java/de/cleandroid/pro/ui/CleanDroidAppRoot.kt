@@ -285,7 +285,8 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                     },
                     onOpenDiagnosticsTab = { navigateToTab(CleanDroidTab.DIAGNOSTICS.route) },
                     onOpenReportDialog = { showReportDialog = true },
-                    onDismissReport = viewModel::dismissReport
+                    onDismissReport = viewModel::dismissReport,
+                    onCancelActiveOperation = viewModel::cancelActiveOperation
                 )
             }
 

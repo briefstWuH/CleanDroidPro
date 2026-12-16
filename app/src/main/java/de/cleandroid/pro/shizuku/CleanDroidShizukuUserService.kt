@@ -15,7 +15,7 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub() {
     companion object {
         private const val MAX_OUTPUT_BYTES = 64 * 1024
         private const val DEFAULT_TIMEOUT_SECONDS = 15L
-        private const val CACHE_ONLY_TIMEOUT_SECONDS = 4L
+        private const val CACHE_ONLY_TIMEOUT_SECONDS = 3L
         private const val PROBE_TIMEOUT_SECONDS = 3L
     }
 

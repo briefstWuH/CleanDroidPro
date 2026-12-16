@@ -72,6 +72,7 @@ import de.cleandroid.pro.domain.model.ScanCategory
 import de.cleandroid.pro.domain.model.ShizukuConnectionState
 import de.cleandroid.pro.ui.CleanDroidFormatters
 import de.cleandroid.pro.ui.theme.AmberReview
+import de.cleandroid.pro.ui.theme.CrimsonBlocked
 import de.cleandroid.pro.ui.theme.EmeraldSafe
 import de.cleandroid.pro.ui.theme.SkyAccent
 import de.cleandroid.pro.ui.theme.SlateSurface
@@ -97,7 +98,8 @@ fun DashboardScreen(
     onOpenReviewShortcut: (DashboardReviewShortcut) -> Unit,
     onOpenDiagnosticsTab: () -> Unit,
     onOpenReportDialog: () -> Unit,
-    onDismissReport: () -> Unit
+    onDismissReport: () -> Unit,
+    onCancelActiveOperation: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -233,6 +235,14 @@ fun DashboardScreen(
                         color = SkyAccent,
                         trackColor = SlateSurfaceHigh
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = onCancelActiveOperation) {
+                            Text("Abbrechen", color = CrimsonBlocked)
+                        }
+                    }
                 }
             }
         }

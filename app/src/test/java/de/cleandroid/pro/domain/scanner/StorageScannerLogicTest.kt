@@ -367,6 +367,28 @@ class StorageScannerLogicTest {
                 isWorkProfileOrManaged = false,
                 isExcluded = true,
                 isProtectedSystemPackage = ShellCommandValidator.isProtectedPackage("com.user.keep")
+            ),
+            AppStorageInfo(
+                packageName = "com.vendor.systemhelper",
+                appName = "Vendor Helper",
+                appBytes = 10_000L,
+                dataBytes = 20_000L,
+                cacheBytes = 6_000_000L,
+                isSystemApp = true,
+                isWorkProfileOrManaged = false,
+                isExcluded = false,
+                isProtectedSystemPackage = false
+            ),
+            AppStorageInfo(
+                packageName = "com.example.tinycache",
+                appName = "Tiny",
+                appBytes = 10_000L,
+                dataBytes = 20_000L,
+                cacheBytes = 512_000L,
+                isSystemApp = false,
+                isWorkProfileOrManaged = false,
+                isExcluded = false,
+                isProtectedSystemPackage = false
             )
         )
 

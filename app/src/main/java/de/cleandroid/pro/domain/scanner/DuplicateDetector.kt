@@ -6,6 +6,7 @@ import de.cleandroid.pro.domain.model.ScannedFileItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.io.File
 import java.io.FileInputStream
 import java.io.RandomAccessFile
@@ -24,6 +25,7 @@ object DuplicateDetector {
     private const val BUFFER_SIZE = 64 * 1024
     private const val PARTIAL_CHUNK_BYTES = 8 * 1024
     private const val PARTIAL_THRESHOLD_BYTES = 16L * 1024L
+    private const val MAX_FULL_HASH_FILE_BYTES = 256L * 1024L * 1024L
 
     suspend fun findDuplicates(
         files: List<File>,
@@ -32,7 +34,11 @@ object DuplicateDetector {
     ): List<DuplicateGroup> = withContext(Dispatchers.IO) {
         val candidatesBySize = files
             .asSequence()
-            .filter { it.isFile && it.canRead() && it.length() >= minSizeBytes }
+            .filter {
+                it.isFile &&
+                    it.canRead() &&
+                    it.length() in minSizeBytes..MAX_FULL_HASH_FILE_BYTES
+            }
             .groupBy { it.length() }
             .filterValues { it.size > 1 }
 
@@ -52,6 +58,7 @@ object DuplicateDetector {
                 } else {
                     processed++
                     onProgress?.invoke(processed, total)
+                    if (processed % 20 == 0) yield()
                 }
             }
 
@@ -59,6 +66,7 @@ object DuplicateDetector {
                 if (partialCollisions.size <= 1) {
                     processed += partialCollisions.size
                     onProgress?.invoke(processed, total)
+                    if (processed % 20 == 0) yield()
                     continue
                 }
 
@@ -71,6 +79,7 @@ object DuplicateDetector {
                     }
                     processed++
                     onProgress?.invoke(processed, total)
+                    if (processed % 20 == 0) yield()
 
                     if (fullHash != null) {
                         val item = ScannedFileItem(

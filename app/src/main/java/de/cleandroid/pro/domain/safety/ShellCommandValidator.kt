@@ -21,19 +21,43 @@ object ShellCommandValidator {
         "com.android.providers.settings",
         "com.android.providers.media",
         "com.android.providers.contacts",
+        "com.android.providers.downloads",
+        "com.android.providers.telephony",
+        "com.android.providers.calendar",
         "com.android.phone",
         "com.android.keychain",
+        "com.android.launcher3",
+        "com.android.webview",
+        "com.android.vending",
+        "com.android.bluetooth",
+        "com.android.nfc",
+        "com.android.shell",
+        "com.android.networkstack",
+        "com.android.telecom",
+        "com.android.server.telecom",
         "com.google.android.gms",
         "com.google.android.gsf",
         "com.google.android.packageinstaller",
         "com.google.android.permissioncontroller",
+        "com.google.android.apps.nexuslauncher",
+        "com.google.android.inputmethod.latin",
+        "com.google.android.as",
+        "com.google.android.webview",
+        "com.google.android.networkstack",
+        "com.google.android.dialer",
+        "com.google.android.setupwizard",
+        "com.google.android.captiveportallogin",
         "moe.shizuku.privileged.api",
         "de.cleandroid.pro",
         "de.cleandroid.pro.debug"
     )
 
-    fun isProtectedPackage(packageName: String): Boolean =
-        packageName.trim() in PROTECTED_SYSTEM_PACKAGES
+    fun isProtectedPackage(packageName: String): Boolean {
+        val trimmed = packageName.trim()
+        return trimmed in PROTECTED_SYSTEM_PACKAGES ||
+            trimmed.contains(".auto_generated_rro") ||
+            trimmed.startsWith("com.android.internal.")
+    }
 
     sealed class ValidationResult {
         data class Allowed(val argv: List<String>, val canonicalCommand: String) : ValidationResult()

@@ -66,6 +66,9 @@ class ScheduledCleanWorker(
             )
 
             val shizukuReady = shizukuBridge.refreshConnectionState() == ShizukuConnectionState.CONNECTED_READY
+            if (shizukuReady && settings.scheduleCleanAppCaches) {
+                shizukuBridge.runDiagnosticProbe()
+            }
             val orchestrator = CleaningOrchestrator(
                 cacheGateway = object : CacheCleanerGateway {
                     override fun currentShizukuState(): ShizukuConnectionState = shizukuBridge.refreshConnectionState()
@@ -85,6 +88,9 @@ class ScheduledCleanWorker(
 
                     override fun measureAppCaches(packages: Collection<String>): Map<String, Long> =
                         scanner.measureAppCaches(packages)
+
+                    override fun isCacheOnlyKnownBlocked(): Boolean =
+                        shizukuBridge.isCacheOnlyKnownBlocked()
                 },
                 storageMeter = object : StorageMeter {
                     override fun availableBytes(): Long = scanner.measureAvailableDataBytes()

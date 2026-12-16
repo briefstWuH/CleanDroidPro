@@ -819,7 +819,7 @@ class CleaningOrchestratorTest {
         assertEquals(4, selectivePlan.actions.size)
         assertTrue(selectivePlan.actions.all { it.method == CleaningMethod.NATIVE_ANDROID_FALLBACK })
 
-        // With Shizuku ready, DIRECT_SAFE_DELETE and SHIZUKU_CACHE_ONLY remain prioritized before any fallback
+        // With Shizuku ready, One-Click STILL skips system and <1MB apps, prioritizing DIRECT_SAFE_DELETE before SHIZUKU_CACHE_ONLY
         val shizukuOrchestrator = createOrchestrator(
             availableSequence = listOf(100_000_000L),
             shizukuState = ShizukuConnectionState.CONNECTED_READY
@@ -831,14 +831,86 @@ class CleaningOrchestratorTest {
             excludedPaths = emptySet(),
             includeAppCaches = true
         )
-        assertEquals(5, shizukuPlan.actions.size)
-        assertEquals(CleaningMethod.DIRECT_SAFE_DELETE, shizukuPlan.actions.first().method)
-        assertTrue(shizukuPlan.actions.drop(1).all { it.method == CleaningMethod.SHIZUKU_CACHE_ONLY })
+        assertEquals(3, shizukuPlan.actions.size)
+        assertEquals(CleaningMethod.DIRECT_SAFE_DELETE, shizukuPlan.actions[0].method)
+        assertEquals(CleaningMethod.SHIZUKU_CACHE_ONLY, shizukuPlan.actions[1].method)
+        assertEquals("com.example.large", shizukuPlan.actions[1].targetPathOrPackage)
+        assertEquals(CleaningMethod.SHIZUKU_CACHE_ONLY, shizukuPlan.actions[2].method)
+        assertEquals("com.example.boundary", shizukuPlan.actions[2].targetPathOrPackage)
+        assertEquals(2, shizukuPlan.skippedItems.size)
+    }
+
+    @Test
+    fun `buildSafeDryRunPlan falls back to NATIVE_ANDROID_FALLBACK when cache-only is known blocked`() {
+        val apps = listOf(
+            AppStorageInfo("com.example.video", "Video", 10L, 10L, 12_000_000L, isSystemApp = false, isWorkProfileOrManaged = false, isExcluded = false)
+        )
+        val blockedOrchestrator = createOrchestrator(
+            availableSequence = listOf(100_000_000L),
+            shizukuState = ShizukuConnectionState.CONNECTED_READY,
+            cacheOnlyKnownBlocked = true
+        )
+        val plan = blockedOrchestrator.buildSafeDryRunPlan(
+            apps = apps,
+            files = emptyList(),
+            excludedPackages = emptySet(),
+            excludedPaths = emptySet(),
+            includeAppCaches = true
+        )
+        assertFalse(plan.usesShizuku)
+        assertEquals(1, plan.actions.size)
+        assertEquals(CleaningMethod.NATIVE_ANDROID_FALLBACK, plan.actions.single().method)
+    }
+
+    @Test
+    fun `executeReviewedPlan circuit breaker stops IPC after two failures or single timeout`() = runTest {
+        val apps = listOf(
+            AppStorageInfo("com.example.one", "One", 10L, 10L, 5_000_000L, false, false, false),
+            AppStorageInfo("com.example.two", "Two", 10L, 10L, 4_000_000L, false, false, false),
+            AppStorageInfo("com.example.three", "Three", 10L, 10L, 3_000_000L, false, false, false),
+            AppStorageInfo("com.example.four", "Four", 10L, 10L, 2_000_000L, false, false, false)
+        )
+
+        var ipcCallsConsecutive = 0
+        val twoFailOrchestrator = createOrchestrator(
+            availableSequence = listOf(100_000_000L, 100_000_000L),
+            shizukuState = ShizukuConnectionState.CONNECTED_READY,
+            onClearAppCache = { _ ->
+                ipcCallsConsecutive++
+                false to "Exit 1"
+            }
+        )
+        val planA = twoFailOrchestrator.buildSafeDryRunPlan(apps, emptyList(), emptySet(), emptySet())
+            .copy(dryRunReviewed = true)
+        val reportA = twoFailOrchestrator.executeReviewedPlan(planA, emptySet(), emptySet(), emptySet())
+        assertEquals(2, ipcCallsConsecutive)
+        assertEquals(0, reportA.succeededCount)
+        assertEquals(4, reportA.failedCount)
+        assertEquals(4, reportA.fallbackRequiredPackages.size)
+        assertTrue(reportA.logs.any { it.contains("SCHUTZABBRUCH [Shizuku]") })
+
+        var ipcCallsTimeout = 0
+        val timeoutOrchestrator = createOrchestrator(
+            availableSequence = listOf(100_000_000L, 100_000_000L),
+            shizukuState = ShizukuConnectionState.CONNECTED_READY,
+            onClearAppCache = { _ ->
+                ipcCallsTimeout++
+                false to "TIMEOUT:Prozess nach 3s abgebrochen"
+            }
+        )
+        val planB = timeoutOrchestrator.buildSafeDryRunPlan(apps.take(3), emptyList(), emptySet(), emptySet())
+            .copy(dryRunReviewed = true)
+        val reportB = timeoutOrchestrator.executeReviewedPlan(planB, emptySet(), emptySet(), emptySet())
+        assertEquals(1, ipcCallsTimeout)
+        assertEquals(3, reportB.failedCount)
+        assertEquals(3, reportB.fallbackRequiredPackages.size)
     }
 
     private fun createOrchestrator(
         availableSequence: List<Long>,
         shizukuState: ShizukuConnectionState = ShizukuConnectionState.CONNECTED_READY,
+        cacheOnlyKnownBlocked: Boolean = false,
+        onClearAppCache: suspend (String) -> Pair<Boolean, String> = { true to "Success" },
         onTrimCaches: suspend (Long) -> Pair<Boolean, String> = { false to "Nicht unterstützt" },
         onMeasureCaches: (Collection<String>) -> Map<String, Long> = { emptyMap() },
         quarantineHandler: (suspend (File, String) -> Boolean)? = null
@@ -853,11 +925,12 @@ class CleaningOrchestratorTest {
         }
         val gateway = object : CacheCleanerGateway {
             override fun currentShizukuState() = shizukuState
+            override fun isCacheOnlyKnownBlocked(): Boolean = cacheOnlyKnownBlocked
             override suspend fun clearAppCacheOnly(
                 packageName: String,
                 excludedPackages: Set<String>,
                 managedProfilePackages: Set<String>
-            ): Pair<Boolean, String> = true to "Success"
+            ): Pair<Boolean, String> = onClearAppCache(packageName)
 
             override suspend fun trimSystemCaches(targetBytes: Long): Pair<Boolean, String> =
                 onTrimCaches(targetBytes)
