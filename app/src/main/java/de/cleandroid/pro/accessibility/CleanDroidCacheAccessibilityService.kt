@@ -1,8 +1,10 @@
 package de.cleandroid.pro.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.app.usage.StorageStatsManager
 import android.content.Intent
+import android.graphics.Path
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
@@ -43,6 +45,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
     private var scrolledOnce: Boolean = false
     private var retriedOpenStorage: Boolean = false
     private var retriedClickClear: Boolean = false
+    private var dumpedStorageTreeForApp: Boolean = false
     private var preClickCacheBytes: Long? = null
     private var stableLowStatTicks: Int = 0
 
@@ -117,6 +120,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
         scrolledOnce = false
         retriedOpenStorage = false
         retriedClickClear = false
+        dumpedStorageTreeForApp = false
         preClickCacheBytes = null
         stableLowStatTicks = 0
     }
@@ -148,6 +152,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             scrolledOnce = false
             retriedOpenStorage = false
             retriedClickClear = false
+            dumpedStorageTreeForApp = false
             preClickCacheBytes = null
             stableLowStatTicks = 0
             beginAppWatchdog()
@@ -201,14 +206,29 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                 when (val match = CacheClearAccessibilityMatcher.findClearCacheButton(snapshots)) {
                     is ClearCacheMatch.Clickable -> {
                         val target = nodeMap[match.targetNodeId]
-                        if (target != null && target.isEnabled &&
+                        val snap = snapshots.firstOrNull { it.id == match.targetNodeId }
+                        val canActionClick = target != null && target.isEnabled &&
                             (target.isClickable || target.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
-                        ) {
+                        if (canActionClick) {
                             preClickCacheBytes = readCurrentCacheBytes(currentPkg)
-                            if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            val actionClicked = target!!.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                            val clicked = if (actionClicked) {
                                 AccessibilityCacheAutomationBus.appendDiagnostic(
-                                    "AUTO-STEP ($currentPkg): Cache leeren angetippt (targetId=${match.targetNodeId})"
+                                    "AUTO-STEP ($currentPkg): Cache leeren angetippt (id=${match.targetNodeId}, cls=${snap?.className?.substringAfterLast('.')}, b=${snap?.boundsLeft}..${snap?.boundsRight}x${snap?.boundsTop}..${snap?.boundsBottom})"
                                 )
+                                true
+                            } else if (snap != null && snap.hasBounds &&
+                                dispatchVerifiedSingleTap(snap.centerX, snap.centerY)
+                            ) {
+                                AccessibilityCacheAutomationBus.appendDiagnostic(
+                                    "AUTO-STEP ($currentPkg): Cache leeren per Gesture-Tap (${snap.centerX},${snap.centerY})"
+                                )
+                                true
+                            } else {
+                                false
+                            }
+
+                            if (clicked) {
                                 step = Step.VERIFY_CLEARED
                                 clickedClearAtMs = now
                                 retriedClickClear = false
@@ -240,6 +260,12 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
 
                     is ClearCacheMatch.NotFound -> {
                         val onAppInfo = CacheClearAccessibilityMatcher.findStorageAndCacheRow(snapshots) != null
+                        if (!onAppInfo && !dumpedStorageTreeForApp &&
+                            (now - storageScreenEnteredAtMs) >= TREE_DUMP_AFTER_MS
+                        ) {
+                            dumpedStorageTreeForApp = true
+                            dumpSanitizedSettingsTree(snapshots, "STORAGE_NOT_FOUND")
+                        }
                         if (onAppInfo && !retriedOpenStorage && (now - storageScreenEnteredAtMs) >= RETRY_OPEN_STORAGE_MS) {
                             retriedOpenStorage = true
                             step = Step.WAIT_APP_INFO
@@ -312,7 +338,16 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                         match is ClearCacheMatch.Clickable &&
                         displayedZero != true -> {
                         val target = nodeMap[match.targetNodeId]
-                        if (target != null && target.isEnabled &&
+                        val snap = snapshots.firstOrNull { it.id == match.targetNodeId }
+                        val gestured = snap != null && snap.hasBounds &&
+                            dispatchVerifiedSingleTap(snap.centerX, snap.centerY)
+                        if (gestured) {
+                            retriedClickClear = true
+                            clickedClearAtMs = now
+                            AccessibilityCacheAutomationBus.appendDiagnostic(
+                                "AUTO-RETRY ($currentPkg): Cache leeren per Gesture-Tap (${snap!!.centerX},${snap.centerY})"
+                            )
+                        } else if (target != null && target.isEnabled &&
                             target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                         ) {
                             retriedClickClear = true
@@ -348,6 +383,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             scrolledOnce = false
             retriedOpenStorage = false
             retriedClickClear = false
+            dumpedStorageTreeForApp = false
             preClickCacheBytes = null
             stableLowStatTicks = 0
             beginAppWatchdog()
@@ -436,9 +472,47 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             }
             .take(4)
             .joinToString("; ") { snap ->
-                "id=${snap.id},p=${snap.parentId},clk=${snap.isClickable},en=${snap.isEnabled},b=${snap.boundsLeft}..${snap.boundsRight}x${snap.boundsTop}..${snap.boundsBottom}"
+                "id=${snap.id},p=${snap.parentId},cls=${snap.className.substringAfterLast('.')},clk=${snap.isClickable},en=${snap.isEnabled},b=${snap.boundsLeft}..${snap.boundsRight}x${snap.boundsTop}..${snap.boundsBottom}"
             }
         return "AUTO-TIMEOUT ($activePackageName): step=${step.name}, activePkg=$activePkg, screen=${screenType.name}, clickables=[$sampleLabels], cacheNodes=[$cacheNodes]"
+    }
+
+    private fun dumpSanitizedSettingsTree(snapshots: List<UiNodeSnapshot>, tag: String) {
+        val header = "SETTINGS-TREE ($activePackageName, $tag): total=${snapshots.size}, screen=${CacheClearAccessibilityMatcher.classifyScreen(snapshots).name}"
+        AccessibilityCacheAutomationBus.appendDiagnostic(header)
+        snapshots
+            .asSequence()
+            .filter { snap ->
+                snap.isClickable ||
+                    snap.text.isNotBlank() ||
+                    snap.contentDescription.isNotBlank() ||
+                    snap.viewIdResourceName.isNotBlank()
+            }
+            .take(24)
+            .forEach { snap ->
+                val rawLabel = (snap.text.ifBlank { snap.contentDescription }).trim()
+                    .replace(Regex("\\s+"), " ")
+                    .take(36)
+                val vid = snap.viewIdResourceName.substringAfterLast('/').take(24)
+                val cls = snap.className.substringAfterLast('.').take(20)
+                AccessibilityCacheAutomationBus.appendDiagnostic(
+                    "N[${snap.id}->p${snap.parentId} cls=$cls clk=${snap.isClickable} en=${snap.isEnabled} b=${snap.boundsLeft},${snap.boundsTop},${snap.boundsRight},${snap.boundsBottom} vid=$vid txt='$rawLabel']"
+                )
+            }
+    }
+
+    private fun dispatchVerifiedSingleTap(centerX: Int, centerY: Int): Boolean {
+        if (centerX < 0 || centerY < 0) return false
+        return runCatching {
+            val tapPath = Path().apply {
+                moveTo(centerX.toFloat(), centerY.toFloat())
+            }
+            val stroke = GestureDescription.StrokeDescription(tapPath, 0L, GESTURE_TAP_DURATION_MS)
+            val gesture = GestureDescription.Builder()
+                .addStroke(stroke)
+                .build()
+            dispatchGesture(gesture, null, null)
+        }.getOrDefault(false)
     }
 
     private fun readCurrentCacheBytes(packageName: String): Long? {
@@ -467,6 +541,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             val text = node.text?.toString().orEmpty()
             val desc = node.contentDescription?.toString().orEmpty()
             val viewId = node.viewIdResourceName.orEmpty()
+            val cls = node.className?.toString().orEmpty()
             val isNodeClickable = node.isClickable ||
                 node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
             node.getBoundsInScreen(boundsRect)
@@ -482,7 +557,8 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                     boundsLeft = boundsRect.left,
                     boundsTop = boundsRect.top,
                     boundsRight = boundsRect.right,
-                    boundsBottom = boundsRect.bottom
+                    boundsBottom = boundsRect.bottom,
+                    className = cls
                 )
             )
             nodeMap[id] = node
@@ -532,7 +608,8 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                 boundsLeft = item.boundsLeft,
                 boundsTop = item.boundsTop,
                 boundsRight = item.boundsRight,
-                boundsBottom = item.boundsBottom
+                boundsBottom = item.boundsBottom,
+                className = item.className
             )
         }
         return snapshots to nodeMap
@@ -568,13 +645,14 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
         val boundsLeft: Int,
         val boundsTop: Int,
         val boundsRight: Int,
-        val boundsBottom: Int
+        val boundsBottom: Int,
+        val className: String
     )
 
     companion object {
         private const val SETTINGS_PACKAGE = "com.android.settings"
-        private const val MAX_CAPTURE_NODES = 300
-        private const val MAX_CAPTURE_DEPTH = 14
+        private const val MAX_CAPTURE_NODES = 600
+        private const val MAX_CAPTURE_DEPTH = 32
         private const val MAX_SUBTREE_TEXTS_PER_NODE = 24
         private const val EVENT_DEBOUNCE_MS = 70L
         private const val NEXT_APP_SETTLE_MS = 300L
@@ -583,8 +661,10 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
         private const val SCROLL_AFTER_MS = 900L
         private const val EMPTY_SETTLE_MS = 1_200L
         private const val RETRY_OPEN_STORAGE_MS = 1_500L
+        private const val TREE_DUMP_AFTER_MS = 1_500L
         private const val MIN_VERIFY_SETTLE_MS = 600L
         private const val RETRY_CLICK_AFTER_MS = 2_000L
+        private const val GESTURE_TAP_DURATION_MS = 55L
         private const val DISABLED_UI_REFRESH_GRACE_MS = 2_500L
         private const val VERIFY_MAX_WAIT_MS = 10_000L
         private const val PER_APP_TIMEOUT_MS = 18_000L

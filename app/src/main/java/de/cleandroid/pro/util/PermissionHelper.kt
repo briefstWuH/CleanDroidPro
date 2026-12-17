@@ -4,6 +4,8 @@ import android.Manifest
 import android.app.Activity
 import android.app.AppOpsManager
 import android.app.usage.UsageStatsManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -159,5 +161,13 @@ object PermissionHelper {
             }
         }
         return result
+    }
+
+    fun copyTextToClipboard(context: Context, label: String, text: String): Boolean {
+        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return false
+        return runCatching {
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+            true
+        }.getOrDefault(false)
     }
 }

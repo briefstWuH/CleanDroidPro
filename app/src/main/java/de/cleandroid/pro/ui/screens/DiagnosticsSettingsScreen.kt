@@ -25,11 +25,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Rule
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
@@ -655,13 +657,29 @@ fun DiagnosticsSettingsScreen(
 
                 Button(
                     onClick = {
-                        exportBackupLauncher.launch("cleandroid-backup-${fileTimestampNow()}.json")
+                        val reportText = onExportDiagnosticsText()
+                        if (PermissionHelper.copyTextToClipboard(context, "CleanDroid Diagnose", reportText)) {
+                            onShowMessage("Diagnosebericht (inkl. Auto-Cache-Protokoll) in Zwischenablage kopiert.")
+                        } else {
+                            onShowMessage("Zwischenablage nicht verfügbar.")
+                        }
                     },
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = SkyAccent,
-                        contentColor = Color(0xFF062030)
+                        containerColor = EmeraldSafe,
+                        contentColor = Color(0xFF052E16)
                     )
+                ) {
+                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Diagnosebericht kopieren", fontWeight = FontWeight.SemiBold)
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        exportBackupLauncher.launch("cleandroid-backup-${fileTimestampNow()}.json")
+                    },
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Outlined.Backup, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
@@ -690,7 +708,7 @@ fun DiagnosticsSettingsScreen(
                     ) {
                         Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Diagnosebericht (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Diagnose (.txt)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -698,47 +716,83 @@ fun DiagnosticsSettingsScreen(
 
         // 6. Diagnosemodus
         item {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column {
-                    Text(
-                        text = "Diagnosemodus",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    val passedCount = checks.count { it.passed }
-                    Text(
-                        text = if (checks.isEmpty()) "Noch keine Prüfungen" else "$passedCount von ${checks.size} Prüfungen bestanden",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MutedTextColor
-                    )
-                }
-                TextButton(
-                    onClick = onRefreshDiagnostics,
-                    enabled = !isRunningDiagnostics
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (isRunningDiagnostics) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = SkyAccent
+                    Column {
+                        Text(
+                            text = "Diagnosemodus",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
                         )
-                        Spacer(Modifier.width(8.dp))
-                        Text("Prüft…", color = SkyAccent)
-                    } else {
-                        Icon(
-                            Icons.Outlined.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = SkyAccent
+                        val passedCount = checks.count { it.passed }
+                        Text(
+                            text = if (checks.isEmpty()) "Noch keine Prüfungen" else "$passedCount von ${checks.size} Prüfungen bestanden",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedTextColor
                         )
+                    }
+                    TextButton(
+                        onClick = onRefreshDiagnostics,
+                        enabled = !isRunningDiagnostics
+                    ) {
+                        if (isRunningDiagnostics) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = SkyAccent
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Prüft…", color = SkyAccent)
+                        } else {
+                            Icon(
+                                Icons.Outlined.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = SkyAccent
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Erneut prüfen", color = SkyAccent)
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val reportText = onExportDiagnosticsText()
+                            if (PermissionHelper.copyTextToClipboard(context, "CleanDroid Diagnose", reportText)) {
+                                onShowMessage("Diagnosebericht (inkl. Auto-Cache-Protokoll) in Zwischenablage kopiert.")
+                            } else {
+                                onShowMessage("Zwischenablage nicht verfügbar.")
+                            }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Erneut prüfen", color = SkyAccent)
+                        Text("Diagnose kopieren", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            exportDiagnosticsLauncher.launch("cleandroid-diagnose-${fileTimestampNow()}.txt")
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Als .txt speichern", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -1096,17 +1150,21 @@ private fun DiagnosticCheckCard(check: DiagnosticCheck) {
                 fontWeight = FontWeight.SemiBold
             )
         }
-        Text(
-            text = check.detail,
-            style = MaterialTheme.typography.bodySmall,
-            color = BodyTextColor
-        )
-        check.recommendation?.takeIf { it.isNotBlank() }?.let { rec ->
-            Text(
-                text = rec,
-                style = MaterialTheme.typography.bodySmall,
-                color = SkyAccent
-            )
+        SelectionContainer {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = check.detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BodyTextColor
+                )
+                check.recommendation?.takeIf { it.isNotBlank() }?.let { rec ->
+                    Text(
+                        text = rec,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SkyAccent
+                    )
+                }
+            }
         }
     }
 }

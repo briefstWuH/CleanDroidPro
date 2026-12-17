@@ -31,24 +31,36 @@ class DiagnosticsEngine(
                 .toMap()
         }
 
-        fun formatReportText(checks: List<DiagnosticCheck>): String {
+        fun formatReportText(
+            checks: List<DiagnosticCheck>,
+            automationTrace: List<String> = emptyList()
+        ): String {
             val passedCount = checks.count { it.passed }
             return buildString {
                 appendLine("CleanDroid Pro – Diagnosebericht (Offline)")
                 appendLine("Bestanden: $passedCount / ${checks.size}")
                 if (checks.isEmpty()) {
                     append("Keine Diagnoseprüfungen vorhanden.")
-                    return@buildString
+                } else {
+                    checks.forEachIndexed { index, check ->
+                        appendLine()
+                        val status = if (check.passed) "[OK]" else "[FEHLER]"
+                        appendLine("${index + 1}. $status ${check.title} (${check.id})")
+                        appendLine("   Detail: ${check.detail}")
+                        val rec = check.recommendation?.trim()
+                        if (!rec.isNullOrEmpty()) {
+                            append("   Empfehlung: $rec")
+                            if (index < checks.lastIndex) appendLine()
+                        }
+                    }
                 }
-                checks.forEachIndexed { index, check ->
+                if (automationTrace.isNotEmpty()) {
                     appendLine()
-                    val status = if (check.passed) "[OK]" else "[FEHLER]"
-                    appendLine("${index + 1}. $status ${check.title} (${check.id})")
-                    appendLine("   Detail: ${check.detail}")
-                    val rec = check.recommendation?.trim()
-                    if (!rec.isNullOrEmpty()) {
-                        append("   Empfehlung: $rec")
-                        if (index < checks.lastIndex) appendLine()
+                    appendLine()
+                    appendLine("--- Auto-Cache-Assistent Protokoll (${automationTrace.size}) ---")
+                    automationTrace.forEachIndexed { idx, line ->
+                        append(line)
+                        if (idx < automationTrace.lastIndex) appendLine()
                     }
                 }
             }.trimEnd()
@@ -287,5 +299,8 @@ class DiagnosticsEngine(
         return checks
     }
 
-    fun formatReportText(checks: List<DiagnosticCheck>): String = Companion.formatReportText(checks)
+    fun formatReportText(
+        checks: List<DiagnosticCheck>,
+        automationTrace: List<String> = emptyList()
+    ): String = Companion.formatReportText(checks, automationTrace)
 }

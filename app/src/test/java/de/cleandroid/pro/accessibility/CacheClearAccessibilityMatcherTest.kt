@@ -384,4 +384,122 @@ class CacheClearAccessibilityMatcherTest {
         )
         assertNull(CacheClearAccessibilityMatcher.readDisplayedCacheZero(mergedCacheComputing))
     }
+
+    @Test
+    fun `vertical-band guard ignores lower Nutzerdaten rows and hop-0 matches clickable child pill`() {
+        // Vertical band test matching Android 18 Beta 1 Speicher screen with full-width rows below buttons
+        val fullSpeicherScreen = listOf(
+            UiNodeSnapshot(0, "", "", "", false, true, null),
+            UiNodeSnapshot(
+                id = 11,
+                text = "",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = 0,
+                boundsLeft = 180,
+                boundsTop = 480,
+                boundsRight = 430,
+                boundsBottom = 600
+            ),
+            UiNodeSnapshot(
+                id = 12,
+                text = "Speicherinhalt löschen",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = true,
+                parentId = 0,
+                boundsLeft = 100,
+                boundsTop = 620,
+                boundsRight = 520,
+                boundsBottom = 680
+            ),
+            UiNodeSnapshot(
+                id = 21,
+                text = "",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = 0,
+                boundsLeft = 820,
+                boundsTop = 480,
+                boundsRight = 1070,
+                boundsBottom = 600
+            ),
+            UiNodeSnapshot(
+                id = 22,
+                text = "Cache leeren",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = true,
+                parentId = 0,
+                boundsLeft = 790,
+                boundsTop = 620,
+                boundsRight = 1100,
+                boundsBottom = 680
+            ),
+            // Full-width row far below (y=1200..1380) spanning right under x=945 — must NOT block Strategy 3!
+            UiNodeSnapshot(
+                id = 30,
+                text = "Nutzerdaten\n527 MB",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = true,
+                parentId = 0,
+                boundsLeft = 60,
+                boundsTop = 1200,
+                boundsRight = 1280,
+                boundsBottom = 1380
+            ),
+            UiNodeSnapshot(
+                id = 31,
+                text = "Zugriff löschen",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = 0,
+                boundsLeft = 80,
+                boundsTop = 1900,
+                boundsRight = 500,
+                boundsBottom = 2020
+            )
+        )
+        assertEquals(
+            ClearCacheMatch.Clickable(21),
+            CacheClearAccessibilityMatcher.findClearCacheButton(fullSpeicherScreen)
+        )
+
+        // hop=0 test: non-clickable label container holding clickable pill child directly underneath it
+        val hop0ChildPillNodes = listOf(
+            UiNodeSnapshot(
+                id = 50,
+                text = "Cache leeren",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = true,
+                parentId = null,
+                subtreeTexts = listOf("Cache leeren")
+            ),
+            UiNodeSnapshot(
+                id = 51,
+                text = "",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = 50
+            )
+        )
+        assertEquals(
+            ClearCacheMatch.Clickable(51),
+            CacheClearAccessibilityMatcher.findClearCacheButton(hop0ChildPillNodes)
+        )
+    }
 }

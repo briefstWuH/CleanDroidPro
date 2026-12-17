@@ -136,5 +136,15 @@ class ShizukuResponseParserTest {
         val emptyReport = DiagnosticsEngine.formatReportText(emptyList())
         assertTrue(emptyReport.contains("Bestanden: 0 / 0"))
         assertTrue(emptyReport.contains("Keine Diagnoseprüfungen vorhanden."))
+
+        val withTrace = DiagnosticsEngine.formatReportText(
+            checks = checks,
+            automationTrace = listOf(
+                "AUTO-START: plan=test1, pkgs=com.google.android.googlequicksearchbox",
+                "AUTO-STEP: Cache leeren angetippt"
+            )
+        )
+        assertTrue(withTrace.contains("--- Auto-Cache-Assistent Protokoll (2) ---"))
+        assertTrue(withTrace.contains("AUTO-STEP: Cache leeren angetippt"))
     }
 }

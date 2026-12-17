@@ -1402,7 +1402,31 @@ class CleanDroidViewModel(
     }
 
     fun buildDiagnosticsReportText(): String =
-        app.diagnosticsEngine.formatReportText(_uiState.value.diagnosticChecks)
+        app.diagnosticsEngine.formatReportText(
+            checks = _uiState.value.diagnosticChecks,
+            automationTrace = AccessibilityCacheAutomationBus.getLastDiagnosticTrace()
+        )
+
+    fun buildExecutionLogCopyText(report: CleaningExecutionReport): String = buildString {
+        appendLine("CleanDroid Pro – Abschlussbericht")
+        appendLine("Zusammenfassung: ${report.summary}")
+        appendLine("Real freigegeben (StatFs): ${CleanDroidFormatters.formatBytes(report.measuredFreedBytes)}")
+        appendLine("Cache-Delta (StorageStatsManager): ${CleanDroidFormatters.formatBytes(report.measuredCacheDeltaBytes)}")
+        appendLine("Gelöschte Dateien: ${CleanDroidFormatters.formatBytes(report.deletedFilesBytes)}")
+        appendLine("In Quarantäne: ${report.quarantinedCount}")
+        appendLine("Aktionen (Erfolg / Fehler): ${report.succeededCount} / ${report.failedCount}")
+        if (report.fallbackRequiredPackages.isNotEmpty()) {
+            appendLine("Offene Fallback-Apps: ${report.fallbackRequiredPackages.joinToString(", ")}")
+        }
+        val extraTrace = AccessibilityCacheAutomationBus.getLastDiagnosticTrace()
+            .filter { it !in report.logs }
+        val combinedLogs = report.logs + extraTrace
+        if (combinedLogs.isNotEmpty()) {
+            appendLine()
+            appendLine("--- Ausführungsprotokoll (${combinedLogs.size}) ---")
+            combinedLogs.forEach { appendLine(it) }
+        }
+    }.trimEnd()
 
     fun requestShizukuPermission() {
         when (app.shizukuBridge.requestPermission()) {

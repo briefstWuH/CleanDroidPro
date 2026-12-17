@@ -411,6 +411,7 @@ fun CleanDroidAppRoot(viewModel: CleanDroidViewModel) {
                 autoOpenedFallbackPkg = pkgs.firstOrNull()
                 viewModel.startAccessibilityCacheQueue(pkgs)
             },
+            onBuildCopyReportText = { viewModel.buildExecutionLogCopyText(currentReport) },
             onDismiss = {
                 showReportDialog = false
                 autoOpenedFallbackPkg = null

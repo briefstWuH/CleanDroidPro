@@ -15,10 +15,12 @@ data class UiNodeSnapshot(
     val boundsLeft: Int = 0,
     val boundsTop: Int = 0,
     val boundsRight: Int = 0,
-    val boundsBottom: Int = 0
+    val boundsBottom: Int = 0,
+    val className: String = ""
 ) {
     val hasBounds: Boolean get() = boundsRight > boundsLeft && boundsBottom > boundsTop
     val centerX: Int get() = (boundsLeft + boundsRight) / 2
+    val centerY: Int get() = (boundsTop + boundsBottom) / 2
     val width: Int get() = (boundsRight - boundsLeft).coerceAtLeast(0)
 }
 
@@ -171,10 +173,10 @@ object CacheClearAccessibilityMatcher {
             }
         }
 
-        // Strategy 2: Material 3 Expressive dedicated Column holding 1 sibling clickable pill + "Cache leeren".
+        // Strategy 2: Material 3 Expressive dedicated container (self hop 0, or parent hop 1..2) holding 1 sibling/child clickable pill.
         for (node in candidateLabels) {
-            var container = node.parentId?.let { nodesById[it] }
-            var hop = 1
+            var container: UiNodeSnapshot? = node
+            var hop = 0
             while (container != null && hop <= 2) {
                 if (!containsForbidden(container, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = true)) {
                     val descendants = collectDescendants(container.id, childrenByParent)
@@ -203,7 +205,10 @@ object CacheClearAccessibilityMatcher {
         }
         for (node in candidateLabels) {
             if (!node.hasBounds) continue
-            val maxAlignDelta = maxOf(node.width / 2 + 40, 140)
+            val verticalBandForbidden = forbiddenNodesWithBounds.filter { fNode ->
+                abs(fNode.centerY - node.centerY) <= 350
+            }
+            val maxAlignDelta = maxOf(node.width / 2 + 80, 180)
             fun isSpatiallyAlignedPill(pill: UiNodeSnapshot): Boolean =
                 pill.id != node.id &&
                     pill.hasBounds &&
@@ -215,8 +220,8 @@ object CacheClearAccessibilityMatcher {
                     abs(pill.centerX - node.centerX) <= maxAlignDelta &&
                     pill.boundsTop < node.boundsTop &&
                     pill.boundsBottom <= node.boundsBottom &&
-                    (node.boundsTop - pill.boundsBottom) <= 260 &&
-                    forbiddenNodesWithBounds.all { fNode ->
+                    (node.boundsTop - pill.boundsBottom) <= 320 &&
+                    verticalBandForbidden.all { fNode ->
                         abs(pill.centerX - fNode.centerX) >= 150 &&
                             abs(pill.centerX - node.centerX) + 100 < abs(pill.centerX - fNode.centerX)
                     }

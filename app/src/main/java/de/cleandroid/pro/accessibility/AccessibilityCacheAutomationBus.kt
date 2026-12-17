@@ -43,9 +43,10 @@ object AccessibilityCacheAutomationBus {
         val diagnosticLogs: List<String> = emptyList()
     )
 
-    private const val MAX_DIAGNOSTIC_LOGS = 20
+    private const val MAX_DIAGNOSTIC_LOGS = 60
     private val lock = Any()
     private val sessionStartListeners = CopyOnWriteArrayList<() -> Unit>()
+    private var lastDiagnosticTrace: List<String> = emptyList()
 
     private val _serviceConnected = MutableStateFlow(false)
     val serviceConnected: StateFlow<Boolean> = _serviceConnected.asStateFlow()
@@ -79,6 +80,9 @@ object AccessibilityCacheAutomationBus {
         val trimmed = message.trim()
         if (trimmed.isEmpty()) return
         synchronized(lock) {
+            if (lastDiagnosticTrace.size < MAX_DIAGNOSTIC_LOGS) {
+                lastDiagnosticTrace = lastDiagnosticTrace + trimmed
+            }
             val session = _activeSession.value ?: return
             if (session.diagnosticLogs.size >= MAX_DIAGNOSTIC_LOGS) return
             _activeSession.value = session.copy(
@@ -87,11 +91,16 @@ object AccessibilityCacheAutomationBus {
         }
     }
 
+    fun getLastDiagnosticTrace(): List<String> = synchronized(lock) { lastDiagnosticTrace }
+
     fun startQueue(planId: String, packages: List<String>): Boolean {
         val cleanedPackages = packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (cleanedPackages.isEmpty()) return false
         synchronized(lock) {
             if (!_serviceConnected.value) return false
+            lastDiagnosticTrace = listOf(
+                "AUTO-START: plan=$planId, pkgs=${cleanedPackages.joinToString(",")}"
+            )
             _activeSession.value = AutomationSession(
                 planId = planId,
                 packages = cleanedPackages,

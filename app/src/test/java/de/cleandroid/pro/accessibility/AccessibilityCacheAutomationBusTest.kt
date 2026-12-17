@@ -131,6 +131,18 @@ class AccessibilityCacheAutomationBusTest {
                 ),
                 result.diagnosticLogs
             )
+
+            // Persistent lastDiagnosticTrace keeps session start + steps even after completion/abort
+            val persisted = AccessibilityCacheAutomationBus.getLastDiagnosticTrace()
+            assertTrue(persisted.any { it.startsWith("AUTO-START: plan=p3") })
+            assertTrue(persisted.contains("AUTO-STEP (com.example.settings): Cache leeren angetippt"))
+
+            assertTrue(AccessibilityCacheAutomationBus.startQueue("p4", listOf("com.example.abort")))
+            AccessibilityCacheAutomationBus.appendDiagnostic("AUTO-TIMEOUT (com.example.abort): test")
+            AccessibilityCacheAutomationBus.abort(abortedByUser = true)
+            val abortedTrace = AccessibilityCacheAutomationBus.getLastDiagnosticTrace()
+            assertTrue(abortedTrace.any { it.startsWith("AUTO-START: plan=p4") })
+            assertTrue(abortedTrace.contains("AUTO-TIMEOUT (com.example.abort): test"))
         } finally {
             AccessibilityCacheAutomationBus.unregisterSessionStartListener(listener)
         }

@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material3.AlertDialog
@@ -367,6 +369,7 @@ fun ExecutionReportDialog(
     onRefreshFallbackCaches: (List<String>) -> Unit = {},
     onTriggerBulkTrimCaches: (() -> Unit)? = null,
     onStartAccessibilityAutoClean: ((List<String>) -> Unit)? = null,
+    onBuildCopyReportText: (() -> String)? = null,
     onDismiss: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
@@ -397,7 +400,14 @@ fun ExecutionReportDialog(
             openedPackages = openedPackages + initialOpenedPackage
         }
     }
-    var showLogs by remember(report.planId) { mutableStateOf(false) }
+    var showLogs by remember(report.planId) {
+        mutableStateOf(report.failedCount > 0 || report.fallbackRequiredPackages.isNotEmpty())
+    }
+    LaunchedEffect(report.failedCount, report.fallbackRequiredPackages.size) {
+        if (report.failedCount > 0 || report.fallbackRequiredPackages.isNotEmpty()) {
+            showLogs = true
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -657,34 +667,59 @@ fun ExecutionReportDialog(
                     }
                 }
 
-                if (report.logs.isNotEmpty()) {
+                if (report.logs.isNotEmpty() || onBuildCopyReportText != null) {
                     item {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showLogs = !showLogs }
-                                .padding(vertical = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Ausführungsprotokoll (${report.logs.size})",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SkyAccent,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Icon(
-                                imageVector = if (showLogs) {
-                                    Icons.Outlined.ExpandLess
-                                } else {
-                                    Icons.Outlined.ExpandMore
-                                },
-                                contentDescription = null,
-                                tint = SkyAccent
-                            )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (onBuildCopyReportText != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val payload = onBuildCopyReportText()
+                                        if (PermissionHelper.copyTextToClipboard(context, "CleanDroid Protokoll", payload)) {
+                                            onShowMessage("Ausführungsprotokoll in Zwischenablage kopiert.")
+                                        } else {
+                                            onShowMessage("Zwischenablage nicht verfügbar.")
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.ContentCopy,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("Protokoll kopieren")
+                                }
+                            }
+                            if (report.logs.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { showLogs = !showLogs }
+                                        .padding(vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Ausführungsprotokoll (${report.logs.size})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = SkyAccent,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Icon(
+                                        imageVector = if (showLogs) {
+                                            Icons.Outlined.ExpandLess
+                                        } else {
+                                            Icons.Outlined.ExpandMore
+                                        },
+                                        contentDescription = null,
+                                        tint = SkyAccent
+                                    )
+                                }
+                            }
                         }
                     }
-                    if (showLogs) {
+                    if (showLogs && report.logs.isNotEmpty()) {
                         items(report.logs) { line ->
                             val lineColor = when {
                                 line.startsWith("OK") -> EmeraldSafe
@@ -692,12 +727,14 @@ fun ExecutionReportDialog(
                                 line.startsWith("FEHLER") || line.startsWith("BLOCKIERT") -> CrimsonBlocked
                                 else -> Color(0xFFCBD5E1)
                             }
-                            Text(
-                                text = line,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = lineColor
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = lineColor
+                                )
+                            }
                         }
                     }
                 }
