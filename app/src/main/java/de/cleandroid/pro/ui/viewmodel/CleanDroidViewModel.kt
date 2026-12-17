@@ -1207,9 +1207,12 @@ class CleanDroidViewModel(
             result.alreadyEmptyPackages.forEach { add("OK [Bereits leer]: $it") }
             result.failedPackages.forEach { add("$fallbackTag: $it") }
         }
-        val totalSucceeded = pending.baseReport.succeededCount +
-            result.clearedPackages.size +
-            result.alreadyEmptyPackages.size
+        val totalSucceeded = ShizukuSettingsCacheAutomation.computeDeduplicatedSucceededCount(
+            baseSucceededCount = pending.baseReport.succeededCount,
+            baseLogs = pending.baseReport.logs,
+            clearedPackages = result.clearedPackages,
+            alreadyEmptyPackages = result.alreadyEmptyPackages
+        )
         val totalFailed = pending.baseReport.failedCount + result.failedPackages.size
         val headlineBytes = maxOf(totalMeasuredFreed, totalCacheDelta)
         val abortSuffix = if (result.abortedByUser) " (abgebrochen)" else ""

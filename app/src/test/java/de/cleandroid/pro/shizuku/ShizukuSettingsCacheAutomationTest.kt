@@ -134,6 +134,7 @@ class ShizukuSettingsCacheAutomationTest {
         var nowMs = 0L
         var clickCount = 0
         var inspectCount = 0
+        val clickTimesMs = mutableListOf<Long>()
         var cacheBytes = 80_000_000L
 
         val gateway = object : ShizukuUiAutomationGateway {
@@ -142,6 +143,7 @@ class ShizukuSettingsCacheAutomationTest {
                 "OPEN_STORAGE" -> "TAPPED_STORAGE;x=500;y=1200"
                 "CLICK_CLEAR_CACHE" -> {
                     clickCount++
+                    clickTimesMs.add(nowMs)
                     if (clickCount == 2) {
                         cacheBytes = 0L
                     }
@@ -167,8 +169,9 @@ class ShizukuSettingsCacheAutomationTest {
         )
 
         val result = automation.runQueue("plan-retry", listOf("com.example.retry"))
-        assertEquals(1, inspectCount)
+        assertEquals(2, inspectCount)
         assertEquals(2, clickCount)
+        assertTrue(clickTimesMs[1] - clickTimesMs[0] >= 2_000L)
         assertEquals(listOf("com.example.retry"), result.clearedPackages)
         assertTrue(logs.any { it.contains("SHIZUKU-RETRY (com.example.retry)") })
     }
@@ -254,5 +257,134 @@ class ShizukuSettingsCacheAutomationTest {
         assertTrue(result.clearedPackages.isEmpty())
         assertTrue(result.failedPackages.isEmpty())
         assertEquals(listOf("OPEN_STORAGE", "CLICK_CLEAR_CACHE"), stepsCalled)
+    }
+
+    @Test
+    fun `verifies quickly via INSPECT_CACHE_STATE at 700ms when StorageStatsManager retains code_cache`() = runTest {
+        var nowMs = 0L
+        var inspectCount = 0
+
+        val gateway = object : ShizukuUiAutomationGateway {
+            override suspend fun openAppDetailsSettings(packageName: String): Boolean = true
+            override suspend fun executeStep(stepAction: String): String = when (stepAction) {
+                "OPEN_STORAGE" -> "TAPPED_STORAGE;x=500;y=1200"
+                "CLICK_CLEAR_CACHE" -> "TAPPED_CLEAR_CACHE;x=725;y=710"
+                "INSPECT_CACHE_STATE" -> {
+                    inspectCount++
+                    "CACHE_STATE;pkg=com.android.settings;computing=false;uiZero=true;btn=DISABLED"
+                }
+                else -> "ERROR"
+            }
+
+            override suspend fun bringAppToForeground(): Boolean = true
+            override suspend fun readCacheBytes(packageName: String): Long? = 290_000_000L
+        }
+
+        val automation = ShizukuSettingsCacheAutomation(
+            gateway = gateway,
+            delayFn = { ms -> nowMs += ms },
+            clockMs = { nowMs },
+            onDiagnostic = {}
+        )
+
+        val result = automation.runQueue("plan-fast-inspect", listOf("com.example.codecache"))
+        assertEquals(listOf("com.example.codecache"), result.clearedPackages)
+        assertEquals(1, inspectCount)
+        assertTrue("Expected total virtual wait < 3000ms, got $nowMs", nowMs < 3_000L)
+    }
+
+    @Test
+    fun `waits through computing state without premature retry until uiZero settles`() = runTest {
+        var nowMs = 0L
+        var inspectCount = 0
+        var clickCount = 0
+
+        val gateway = object : ShizukuUiAutomationGateway {
+            override suspend fun openAppDetailsSettings(packageName: String): Boolean = true
+            override suspend fun executeStep(stepAction: String): String = when (stepAction) {
+                "OPEN_STORAGE" -> "TAPPED_STORAGE;x=500;y=1200"
+                "CLICK_CLEAR_CACHE" -> {
+                    clickCount++
+                    "TAPPED_CLEAR_CACHE;x=725;y=710"
+                }
+                "INSPECT_CACHE_STATE" -> {
+                    inspectCount++
+                    if (inspectCount == 1) {
+                        "CACHE_STATE;pkg=com.android.settings;computing=true;uiZero=null;btn=NOT_FOUND"
+                    } else {
+                        "CACHE_STATE;pkg=com.android.settings;computing=false;uiZero=true;btn=DISABLED"
+                    }
+                }
+                else -> "ERROR"
+            }
+
+            override suspend fun bringAppToForeground(): Boolean = true
+            override suspend fun readCacheBytes(packageName: String): Long? = 50_000_000L
+        }
+
+        val automation = ShizukuSettingsCacheAutomation(
+            gateway = gateway,
+            delayFn = { ms -> nowMs += ms },
+            clockMs = { nowMs },
+            onDiagnostic = {}
+        )
+
+        val result = automation.runQueue("plan-compute", listOf("com.example.compute"))
+        assertEquals(2, inspectCount)
+        assertEquals(1, clickCount)
+        assertEquals(listOf("com.example.compute"), result.clearedPackages)
+    }
+
+    @Test
+    fun `computeDeduplicatedSucceededCount avoids double counting external and auto-cache for same package`() {
+        val baseLogs = listOf(
+            "OK [Shizuku Ext.-Cache]: com.microsoft.emmx (1 Dateien, 0,0 MB entfernt; verbleibender interner Cache über Android App-Info)",
+            "OK [Shizuku Ext.-Cache]: com.microsoft.office.outlook (1 Dateien, 0,0 MB entfernt; verbleibender interner Cache über Android App-Info)"
+        )
+        val tenApps = listOf(
+            "com.google.android.aicore",
+            "com.microsoft.emmx",
+            "com.google.android.googlequicksearchbox",
+            "com.instagram.android",
+            "com.facebook.katana",
+            "com.android.chrome",
+            "com.microsoft.office.outlook",
+            "com.whatsapp",
+            "com.lgeha.nuts",
+            "com.nordvpn.android"
+        )
+
+        // All 10 auto-cleared + 2 ext-cache -> 10 unique app successes (not 12)
+        assertEquals(
+            10,
+            ShizukuSettingsCacheAutomation.computeDeduplicatedSucceededCount(
+                baseSucceededCount = 2,
+                baseLogs = baseLogs,
+                clearedPackages = tenApps,
+                alreadyEmptyPackages = emptyList()
+            )
+        )
+
+        // If emmx failed auto-cache, its ext-cache success remains counted
+        assertEquals(
+            10,
+            ShizukuSettingsCacheAutomation.computeDeduplicatedSucceededCount(
+                baseSucceededCount = 2,
+                baseLogs = baseLogs,
+                clearedPackages = tenApps.filterNot { it == "com.microsoft.emmx" },
+                alreadyEmptyPackages = emptyList()
+            )
+        )
+
+        // Unrelated deleted files in baseSucceededCount are preserved
+        assertEquals(
+            12,
+            ShizukuSettingsCacheAutomation.computeDeduplicatedSucceededCount(
+                baseSucceededCount = 4,
+                baseLogs = baseLogs,
+                clearedPackages = tenApps,
+                alreadyEmptyPackages = emptyList()
+            )
+        )
     }
 }

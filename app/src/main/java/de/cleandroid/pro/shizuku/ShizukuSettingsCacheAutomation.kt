@@ -203,7 +203,7 @@ class ShizukuSettingsCacheAutomation(
             delayFn(POST_CLICK_SETTLE_MS)
             var verifyStartMs = clockMs()
             var stableLowTicks = 0
-            var inspectedAtMidpoint = false
+            var nextInspectAtMs = FIRST_INSPECT_AFTER_MS
             var retriedTap = false
             var lastLiveBytes: Long? = null
 
@@ -224,8 +224,8 @@ class ShizukuSettingsCacheAutomation(
                 }
 
                 val elapsed = clockMs() - verifyStartMs
-                if (!inspectedAtMidpoint && elapsed >= INSPECT_AFTER_MS) {
-                    inspectedAtMidpoint = true
+                if (elapsed >= nextInspectAtMs) {
+                    nextInspectAtMs = elapsed + SUBSEQUENT_INSPECT_INTERVAL_MS
                     val inspectRes = gateway.executeStep("INSPECT_CACHE_STATE")
                     if (inspectRes.startsWith("CACHE_STATE")) {
                         val inspPkg = parseParam(inspectRes, "pkg")
@@ -242,14 +242,14 @@ class ShizukuSettingsCacheAutomation(
                             cleared.add(pkg)
                             break
                         }
-                        if (!computing && btn == "CLICKABLE" && !retriedTap) {
+                        if (!computing && btn == "CLICKABLE" && !retriedTap && elapsed >= RETRY_TAP_AFTER_MS) {
                             val retryRes = gateway.executeStep("CLICK_CLEAR_CACHE")
                             when (retryRes.substringBefore(';')) {
                                 "TAPPED_CLEAR_CACHE" -> {
                                     retriedTap = true
                                     verifyStartMs = clockMs()
                                     stableLowTicks = 0
-                                    inspectedAtMidpoint = false
+                                    nextInspectAtMs = FIRST_INSPECT_AFTER_MS
                                     log("SHIZUKU-RETRY ($pkg): Cache leeren erneut angetippt ($retryRes)")
                                     delayFn(POST_CLICK_SETTLE_MS)
                                     continue
@@ -352,20 +352,36 @@ class ShizukuSettingsCacheAutomation(
         private const val PHASE_MAX_ATTEMPTS = 4
         private const val REQUIRED_STABLE_LOW_TICKS = 2
 
-        private const val APP_INFO_SETTLE_MS = 650L
-        private const val STORAGE_SCREEN_SETTLE_MS = 700L
+        private const val APP_INFO_SETTLE_MS = 350L
+        private const val STORAGE_SCREEN_SETTLE_MS = 400L
         private const val TRANSITION_RETRY_MS = 400L
         private const val SCROLL_SETTLE_MS = 450L
         private const val DUMP_RETRY_MS = 500L
         private const val NOT_FOUND_RETRY_MS = 600L
         private const val COMPUTING_RECHECK_MS = 700L
-        private const val POST_CLICK_SETTLE_MS = 600L
-        private const val INSPECT_AFTER_MS = 2_500L
-        private const val VERIFY_POLL_INTERVAL_MS = 350L
+        private const val POST_CLICK_SETTLE_MS = 400L
+        private const val FIRST_INSPECT_AFTER_MS = 700L
+        private const val SUBSEQUENT_INSPECT_INTERVAL_MS = 1_400L
+        private const val RETRY_TAP_AFTER_MS = 2_000L
+        private const val VERIFY_POLL_INTERVAL_MS = 250L
         private const val VERIFY_MAX_WAIT_MS = 10_000L
         private const val MANUAL_FALLBACK_WAIT_MS = 10_000L
 
         private const val VERIFIED_EMPTY_STAT_THRESHOLD_BYTES = 64L * 1024L
         private const val SIGNIFICANT_CACHE_THRESHOLD_BYTES = 512L * 1024L
+
+        fun computeDeduplicatedSucceededCount(
+            baseSucceededCount: Int,
+            baseLogs: List<String>,
+            clearedPackages: Collection<String>,
+            alreadyEmptyPackages: Collection<String>
+        ): Int {
+            val autoSucceeded = (clearedPackages + alreadyEmptyPackages).toSet()
+            val alreadyCountedExternal = autoSucceeded.count { pkg ->
+                val prefix = "OK [Shizuku Ext.-Cache]: $pkg "
+                baseLogs.any { it.startsWith(prefix) }
+            }.coerceAtMost(baseSucceededCount.coerceAtLeast(0))
+            return (baseSucceededCount - alreadyCountedExternal).coerceAtLeast(0) + autoSucceeded.size
+        }
     }
 }
