@@ -966,6 +966,58 @@ class CleaningOrchestratorTest {
     }
 
     @Test
+    fun `buildSafeDryRunPlan combines SHIZUKU_TRIM_CACHES and SHIZUKU_EXTERNAL_CACHE with zero fallbackRequiredPackages`() = runTest {
+        val apps = listOf(
+            AppStorageInfo("com.android.chrome", "Chrome", 10L, 10L, 600_000_000L, false, false, false),
+            AppStorageInfo("com.example.tiny", "Tiny", 10L, 10L, 2_000_000L, false, false, false),
+            AppStorageInfo("com.android.camera", "SystemCam", 10L, 10L, 90_000_000L, isSystemApp = true, isWorkProfileOrManaged = false, isExcluded = false)
+        )
+        val extCleared = mutableListOf<String>()
+        val orchestrator = createOrchestrator(
+            availableSequence = listOf(50_000_000_000L, 50_020_000_000L),
+            shizukuState = ShizukuConnectionState.CONNECTED_READY,
+            cacheOnlyKnownBlocked = true,
+            trimCachesSupported = true,
+            externalCacheSupported = true,
+            onClearExternalAppCache = { pkg ->
+                extCleared.add(pkg)
+                true to "EXT_CACHE:files=2;bytes=5000000"
+            },
+            onTrimCaches = { true to "Success" }
+        )
+
+        val plan = orchestrator.buildSafeDryRunPlan(
+            apps = apps,
+            files = emptyList(),
+            excludedPackages = emptySet(),
+            excludedPaths = emptySet(),
+            includeAppCaches = true,
+            trimCachesTargetBytes = 256_000_000_000L,
+            trimCachesEstimatedBytes = 692_000_000L
+        )
+
+        assertTrue(plan.usesShizuku)
+        assertEquals(2, plan.actions.size)
+        assertEquals(CleaningMethod.SHIZUKU_EXTERNAL_CACHE, plan.actions[0].method)
+        assertEquals("com.android.chrome", plan.actions[0].targetPathOrPackage)
+        assertEquals(0L, plan.actions[0].estimatedBytes)
+        assertEquals(CleaningMethod.SHIZUKU_TRIM_CACHES, plan.actions[1].method)
+        assertEquals(692_000_000L, plan.totalEstimatedBytes)
+
+        val report = orchestrator.executeReviewedPlan(
+            plan = plan.copy(dryRunReviewed = true),
+            excludedPackages = emptySet(),
+            excludedPaths = emptySet(),
+            managedProfilePackages = emptySet()
+        )
+        assertEquals(listOf("com.android.chrome"), extCleared)
+        assertEquals(2, report.succeededCount)
+        assertEquals(0, report.failedCount)
+        assertEquals(5_000_000L, report.deletedFilesBytes)
+        assertTrue(report.fallbackRequiredPackages.isEmpty())
+    }
+
+    @Test
     fun `executeReviewedPlan circuit breaker stops IPC after two failures or single timeout`() = runTest {
         val apps = listOf(
             AppStorageInfo("com.example.one", "One", 10L, 10L, 5_000_000L, false, false, false),

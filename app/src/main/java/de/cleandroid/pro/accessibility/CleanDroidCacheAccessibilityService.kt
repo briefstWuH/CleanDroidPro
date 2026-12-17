@@ -213,6 +213,9 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
 
             Step.WAIT_STORAGE_SCREEN -> {
                 if (CacheClearAccessibilityMatcher.isStorageMetricsScreen(snapshots)) {
+                    if (!sawStorageScreenForApp) {
+                        preClickCacheBytes = readCurrentCacheBytes(currentPkg)
+                    }
                     sawStorageScreenForApp = true
                 }
 
@@ -273,7 +276,36 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                         }
 
                         val elapsedInStorage = now - storageScreenEnteredAtMs
-                        if (sawStorageScreenForApp && elapsedInStorage >= STORAGE_BUTTON_MISSING_TIMEOUT_MS) {
+                        if (sawStorageScreenForApp) {
+                            val computing = CacheClearAccessibilityMatcher.isComputingStorage(snapshots)
+                            val displayedZero = CacheClearAccessibilityMatcher.readDisplayedCacheZero(snapshots)
+                            val liveCacheBytes = readCurrentCacheBytes(currentPkg)
+                            val statZeroOrDropped = liveCacheBytes != null && (
+                                liveCacheBytes <= VERIFIED_EMPTY_STAT_THRESHOLD_BYTES ||
+                                    (
+                                        preClickCacheBytes != null &&
+                                            preClickCacheBytes!! >= SIGNIFICANT_CACHE_THRESHOLD_BYTES &&
+                                            liveCacheBytes <= preClickCacheBytes!! / 10L
+                                        )
+                                )
+                            if (statZeroOrDropped) {
+                                stableLowStatTicks++
+                            } else {
+                                stableLowStatTicks = 0
+                            }
+                            if (elapsedInStorage >= TREE_DUMP_AFTER_MS &&
+                                !computing &&
+                                (displayedZero == true || (stableLowStatTicks >= 2 && displayedZero != false))
+                            ) {
+                                AccessibilityCacheAutomationBus.appendDiagnostic(
+                                    "AUTO-VERIFIED ($currentPkg): Cache nach Tipp sicher leer (uiZero=$displayedZero, liveBytes=${liveCacheBytes ?: -1})"
+                                )
+                                advanceAfterOutcome(currentPkg, AccessibilityCacheAutomationBus.PackageOutcome.CLEARED)
+                                return
+                            }
+                        }
+
+                        if (sawStorageScreenForApp && elapsedInStorage >= GUIDED_MANUAL_WAIT_MS) {
                             if (!dumpedStorageTreeForApp) {
                                 dumpedStorageTreeForApp = true
                                 dumpActionButtonBandDiagnostic(root, nodeMap, snapshots)
@@ -879,13 +911,13 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
         private const val EMPTY_SETTLE_MS = 1_200L
         private const val RETRY_OPEN_STORAGE_MS = 1_500L
         private const val TREE_DUMP_AFTER_MS = 1_500L
-        private const val STORAGE_BUTTON_MISSING_TIMEOUT_MS = 4_500L
+        private const val GUIDED_MANUAL_WAIT_MS = 18_000L
         private const val MIN_VERIFY_SETTLE_MS = 600L
         private const val RETRY_CLICK_AFTER_MS = 2_000L
         private const val GESTURE_TAP_DURATION_MS = 55L
         private const val DISABLED_UI_REFRESH_GRACE_MS = 2_500L
         private const val VERIFY_MAX_WAIT_MS = 10_000L
-        private const val PER_APP_TIMEOUT_MS = 18_000L
+        private const val PER_APP_TIMEOUT_MS = 24_000L
         private const val VERIFIED_EMPTY_STAT_THRESHOLD_BYTES = 64L * 1024L
         private const val SIGNIFICANT_CACHE_THRESHOLD_BYTES = 512L * 1024L
         private const val RETURN_CHECK_DELAY_MS = 450L

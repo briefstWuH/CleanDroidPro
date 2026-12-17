@@ -91,6 +91,13 @@ object AccessibilityCacheAutomationBus {
         }
     }
 
+    fun beginExternalDiagnosticTrace(startLine: String) {
+        val trimmed = startLine.trim()
+        synchronized(lock) {
+            lastDiagnosticTrace = if (trimmed.isEmpty()) emptyList() else listOf(trimmed)
+        }
+    }
+
     fun getLastDiagnosticTrace(): List<String> = synchronized(lock) { lastDiagnosticTrace }
 
     fun startQueue(planId: String, packages: List<String>): Boolean {

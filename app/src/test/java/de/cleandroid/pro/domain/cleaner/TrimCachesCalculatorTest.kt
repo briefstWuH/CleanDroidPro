@@ -18,8 +18,8 @@ class TrimCachesCalculatorTest {
             totalBytes = 6L * gib,
             allAppCacheBytes = 350L * mib
         )
-        assertTrue(emuTarget > 2L * gib)
-        assertTrue(emuTarget <= 6L * gib - 256L * mib)
+        assertTrue(emuTarget >= 6L * gib)
+        assertTrue(emuTarget <= ShellCommandValidator.MAX_TRIM_CACHES_BYTES)
         assertEquals(350L * mib, emuEstimate)
         assertTrue(ShellCommandValidator.validateTrimCaches(emuTarget) is ShellCommandValidator.ValidationResult.Allowed)
 
@@ -29,7 +29,7 @@ class TrimCachesCalculatorTest {
             totalBytes = 256L * gib,
             allAppCacheBytes = 2560L * mib
         )
-        assertTrue(pixel256Target >= 120L * gib + 2560L * mib + 2L * gib)
+        assertTrue(pixel256Target >= 256L * gib)
         assertEquals(2560L * mib, pixel256Estimate)
         assertTrue(ShellCommandValidator.validateTrimCaches(pixel256Target) is ShellCommandValidator.ValidationResult.Allowed)
 
@@ -39,7 +39,7 @@ class TrimCachesCalculatorTest {
             totalBytes = 1000L * gib,
             allAppCacheBytes = 4L * gib
         )
-        assertTrue(pixel1TbTarget > 750L * gib)
+        assertTrue(pixel1TbTarget >= 1000L * gib)
         assertTrue(pixel1TbTarget <= ShellCommandValidator.MAX_TRIM_CACHES_BYTES)
         assertEquals(4L * gib, pixel1TbEstimate)
         assertTrue(ShellCommandValidator.validateTrimCaches(pixel1TbTarget) is ShellCommandValidator.ValidationResult.Allowed)

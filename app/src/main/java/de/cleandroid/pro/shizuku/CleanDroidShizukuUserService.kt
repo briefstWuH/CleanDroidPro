@@ -1,6 +1,10 @@
 package de.cleandroid.pro.shizuku
 
 import android.os.Build
+import de.cleandroid.pro.BuildConfig
+import de.cleandroid.pro.accessibility.UiAutomatorTapDecision
+import de.cleandroid.pro.accessibility.UiAutomatorTree
+import de.cleandroid.pro.accessibility.UiAutomatorXmlParser
 import de.cleandroid.pro.domain.safety.ExternalAppCacheCleaner
 import de.cleandroid.pro.domain.safety.ShellCommandValidator
 import java.io.ByteArrayOutputStream
@@ -14,11 +18,23 @@ import kotlin.system.exitProcess
  */
 class CleanDroidShizukuUserService : ICleanDroidShellService.Stub() {
 
+    private sealed interface CaptureResult {
+        data class Parsed(val tree: UiAutomatorTree) : CaptureResult
+        data class Retryable(val reason: String) : CaptureResult
+    }
+
     companion object {
         private const val MAX_OUTPUT_BYTES = 64 * 1024
+        private const val MAX_XML_DUMP_BYTES = 2 * 1024 * 1024L
         private const val DEFAULT_TIMEOUT_SECONDS = 15L
         private const val CACHE_ONLY_TIMEOUT_SECONDS = 3L
         private const val PROBE_TIMEOUT_SECONDS = 3L
+        private const val AM_START_TIMEOUT_SECONDS = 5L
+        private const val UI_DUMP_TIMEOUT_SECONDS = 12L
+        private const val INPUT_TIMEOUT_SECONDS = 4L
+        private const val UI_DUMP_PATH = "/data/local/tmp/cleandroid_ui_dump.xml"
+        private const val MIN_SWIPE_COORD = 50
+        private const val MAX_SWIPE_COORD = 4000
     }
 
     override fun clearAppCacheOnly(packageName: String?): String {
@@ -84,7 +100,13 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub() {
             dataDir.exists() && dataDir.isDirectory && dataDir.canRead()
         }.getOrDefault(false)
 
-        return "EXIT:0|SDK=$sdkInt;RELEASE=$release;UID=${android.os.Process.myUid()};CACHE_ONLY_FLAG=$supportsCacheOnly;TRIM_CACHES=$supportsTrimCaches$cacheOnlyNote;EXT_CACHE_ACCESS=$extCacheAccess"
+        val uiAutomatorAvailable = runCatching {
+            File("/system/bin/uiautomator").canExecute() && File("/system/bin/input").canExecute()
+        }.getOrDefault(false)
+
+        return "EXIT:0|SDK=$sdkInt;RELEASE=$release;UID=${android.os.Process.myUid()};" +
+            "CACHE_ONLY_FLAG=$supportsCacheOnly;TRIM_CACHES=$supportsTrimCaches$cacheOnlyNote;" +
+            "EXT_CACHE_ACCESS=$extCacheAccess;UI_AUTOMATOR=$uiAutomatorAvailable"
     }
 
     override fun clearExternalAppCache(packageName: String?): String {
@@ -99,9 +121,184 @@ class CleanDroidShizukuUserService : ICleanDroidShellService.Stub() {
         }
     }
 
+    override fun openAppDetailsSettings(packageName: String?): String {
+        val pkg = packageName.orEmpty().trim()
+        val validation = ShellCommandValidator.validatePackageForCacheClear(pkg)
+        if (validation is ShellCommandValidator.ValidationResult.Denied) {
+            return "EXIT:126|DENIED:${validation.reason}"
+        }
+        val argv = listOf(
+            "am",
+            "start",
+            "--user",
+            "0",
+            "-a",
+            "android.settings.APPLICATION_DETAILS_SETTINGS",
+            "-d",
+            "package:$pkg",
+            "-f",
+            "0x14000000"
+        )
+        return executeAllowlistedProcess(argv, timeoutSeconds = AM_START_TIMEOUT_SECONDS)
+    }
+
+    override fun executeVerifiedSettingsCacheStep(stepAction: String?): String {
+        val action = stepAction.orEmpty().trim()
+        if (action !in setOf("OPEN_STORAGE", "SCROLL_DOWN", "CLICK_CLEAR_CACHE", "INSPECT_CACHE_STATE")) {
+            return "EXIT:126|DENIED:Unzulässige Settings-Aktion"
+        }
+
+        val capture = captureAndParseUiTree()
+        val tree = when (capture) {
+            is CaptureResult.Retryable -> return "EXIT:0|UI_DUMP_RETRYABLE;err=${capture.reason}"
+            is CaptureResult.Parsed -> capture.tree
+        }
+
+        return when (action) {
+            "OPEN_STORAGE" -> when (val decision = UiAutomatorXmlParser.selectSafeStorageRowTapTarget(tree)) {
+                UiAutomatorTapDecision.AlreadyOnStorage -> "EXIT:0|ALREADY_ON_STORAGE"
+                UiAutomatorTapDecision.AlreadyEmpty -> "EXIT:0|ALREADY_ON_STORAGE"
+                is UiAutomatorTapDecision.WrongPackage -> "EXIT:0|LEFT_SETTINGS;pkg=${sanitizeField(decision.detectedPackage)}"
+                is UiAutomatorTapDecision.SafetyRejected -> "EXIT:0|SAFETY_REJECTED;reason=${sanitizeField(decision.reason)}"
+                is UiAutomatorTapDecision.NotFound -> "EXIT:0|STORAGE_ROW_NOT_FOUND;diag=${sanitizeField(decision.diagnostic)}"
+                is UiAutomatorTapDecision.Tap -> {
+                    val tapRaw = executeAllowlistedProcess(
+                        listOf("input", "tap", decision.x.toString(), decision.y.toString()),
+                        timeoutSeconds = INPUT_TIMEOUT_SECONDS
+                    )
+                    if (tapRaw.startsWith("EXIT:0|")) {
+                        "EXIT:0|TAPPED_STORAGE;x=${decision.x};y=${decision.y};label=${sanitizeField(decision.label)};b=${sanitizeField(decision.bounds)}"
+                    } else {
+                        "EXIT:1|TAP_FAILED;err=${sanitizeField(tapRaw.substringAfter('|', tapRaw))}"
+                    }
+                }
+            }
+
+            "SCROLL_DOWN" -> {
+                if (tree.activePackage != UiAutomatorXmlParser.SETTINGS_PACKAGE) {
+                    return "EXIT:0|LEFT_SETTINGS;pkg=${sanitizeField(tree.activePackage)}"
+                }
+                val bounds = tree.rootBounds
+                val midX = if (bounds != null && bounds.isValid) {
+                    ((bounds.left + bounds.right) / 2).coerceIn(MIN_SWIPE_COORD, MAX_SWIPE_COORD)
+                } else {
+                    500
+                }
+                val startY = if (bounds != null && bounds.isValid) {
+                    (bounds.top + (bounds.height * 72 / 100)).coerceIn(MIN_SWIPE_COORD, MAX_SWIPE_COORD)
+                } else {
+                    1500
+                }
+                val endY = if (bounds != null && bounds.isValid) {
+                    (bounds.top + (bounds.height * 28 / 100)).coerceIn(MIN_SWIPE_COORD, MAX_SWIPE_COORD)
+                } else {
+                    650
+                }
+                val swipeRaw = executeAllowlistedProcess(
+                    listOf("input", "swipe", midX.toString(), startY.toString(), midX.toString(), endY.toString(), "260"),
+                    timeoutSeconds = INPUT_TIMEOUT_SECONDS
+                )
+                if (swipeRaw.startsWith("EXIT:0|")) {
+                    "EXIT:0|SCROLLED;x=$midX;y1=$startY;y2=$endY"
+                } else {
+                    "EXIT:1|SCROLL_FAILED;err=${sanitizeField(swipeRaw.substringAfter('|', swipeRaw))}"
+                }
+            }
+
+            "CLICK_CLEAR_CACHE" -> when (val decision = UiAutomatorXmlParser.selectSafeClearCacheTapTarget(tree)) {
+                UiAutomatorTapDecision.AlreadyEmpty -> "EXIT:0|ALREADY_EMPTY"
+                UiAutomatorTapDecision.AlreadyOnStorage -> "EXIT:0|CLEAR_CACHE_NOT_FOUND"
+                is UiAutomatorTapDecision.WrongPackage -> "EXIT:0|LEFT_SETTINGS;pkg=${sanitizeField(decision.detectedPackage)}"
+                is UiAutomatorTapDecision.SafetyRejected -> "EXIT:0|SAFETY_REJECTED;reason=${sanitizeField(decision.reason)}"
+                is UiAutomatorTapDecision.NotFound -> "EXIT:0|CLEAR_CACHE_NOT_FOUND;diag=${sanitizeField(decision.diagnostic)}"
+                is UiAutomatorTapDecision.Tap -> {
+                    val tapRaw = executeAllowlistedProcess(
+                        listOf("input", "tap", decision.x.toString(), decision.y.toString()),
+                        timeoutSeconds = INPUT_TIMEOUT_SECONDS
+                    )
+                    if (tapRaw.startsWith("EXIT:0|")) {
+                        "EXIT:0|TAPPED_CLEAR_CACHE;x=${decision.x};y=${decision.y};label=${sanitizeField(decision.label)};b=${sanitizeField(decision.bounds)}"
+                    } else {
+                        "EXIT:1|TAP_FAILED;err=${sanitizeField(tapRaw.substringAfter('|', tapRaw))}"
+                    }
+                }
+            }
+
+            "INSPECT_CACHE_STATE" -> {
+                val state = UiAutomatorXmlParser.inspectCacheState(tree)
+                "EXIT:0|CACHE_STATE;pkg=${sanitizeField(state.activePackage)};computing=${state.isComputing};uiZero=${state.displayedCacheZero};btn=${state.clearButtonState}"
+            }
+
+            else -> "EXIT:126|DENIED:Unzulässige Settings-Aktion"
+        }
+    }
+
+    override fun bringCleanDroidToForeground(): String {
+        val appId = BuildConfig.APPLICATION_ID
+        if (!appId.startsWith("de.cleandroid.pro")) {
+            return "EXIT:126|DENIED:Ungültige App-ID"
+        }
+        val component = "$appId/de.cleandroid.pro.MainActivity"
+        val argv = listOf(
+            "am",
+            "start",
+            "--user",
+            "0",
+            "-n",
+            component,
+            "-f",
+            "0x34000000"
+        )
+        return executeAllowlistedProcess(argv, timeoutSeconds = AM_START_TIMEOUT_SECONDS)
+    }
+
     override fun destroy() {
         exitProcess(0)
     }
+
+    private fun captureAndParseUiTree(): CaptureResult {
+        val dumpFile = File(UI_DUMP_PATH)
+        runCatching { if (dumpFile.exists()) dumpFile.delete() }
+        return try {
+            val dumpRaw = executeAllowlistedProcess(
+                listOf("uiautomator", "dump", dumpFile.absolutePath),
+                timeoutSeconds = UI_DUMP_TIMEOUT_SECONDS
+            )
+            val dumpBody = dumpRaw.substringAfter('|', "")
+            if (dumpRaw.startsWith("EXIT:124|") ||
+                !dumpRaw.startsWith("EXIT:0|") ||
+                dumpBody.contains("could not get idle state", ignoreCase = true) ||
+                dumpBody.contains("ERROR:", ignoreCase = true)
+            ) {
+                return CaptureResult.Retryable(sanitizeField(dumpBody.ifBlank { dumpRaw }, maxLen = 180))
+            }
+
+            if (!dumpFile.exists() || !dumpFile.isFile) {
+                return CaptureResult.Retryable("dump_file_missing")
+            }
+            val size = dumpFile.length()
+            if (size <= 0L || size > MAX_XML_DUMP_BYTES) {
+                return CaptureResult.Retryable("dump_size_invalid_$size")
+            }
+            val xml = runCatching { dumpFile.readText(Charsets.UTF_8) }.getOrElse { err ->
+                return CaptureResult.Retryable(sanitizeField(err.message ?: err.javaClass.simpleName, maxLen = 180))
+            }
+            val tree = UiAutomatorXmlParser.parse(xml)
+                ?: return CaptureResult.Retryable("xml_parse_empty")
+            CaptureResult.Parsed(tree)
+        } finally {
+            runCatching { dumpFile.delete() }
+        }
+    }
+
+    private fun sanitizeField(raw: String, maxLen: Int = 520): String =
+        raw.trim()
+            .replace('|', ' ')
+            .replace(';', ',')
+            .replace('\n', ' ')
+            .replace('\r', ' ')
+            .replace(Regex("\\s+"), " ")
+            .take(maxLen)
 
     private fun extractValidHelpOutput(raw: String): String {
         if (raw.startsWith("EXIT:124|TIMEOUT:", ignoreCase = true) ||

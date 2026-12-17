@@ -280,13 +280,16 @@ fun AppsScreen(
             shizukuCapabilities.probed &&
             shizukuCapabilities.trimCachesSupported
 
+        val shizukuAutoActive = shizukuState == ShizukuConnectionState.CONNECTED_READY &&
+            shizukuCapabilities.uiAutomationSupported
+
         LazyColumn(
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item(key = "auto_cache_guidance_banner") {
-                val accent = if (accessibilityActive) EmeraldSafe else SkyAccent
+                val accent = if (shizukuAutoActive || accessibilityActive) EmeraldSafe else SkyAccent
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -295,7 +298,19 @@ fun AppsScreen(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (accessibilityActive) {
+                    if (shizukuAutoActive) {
+                        Text(
+                            text = "Shizuku Auto-Cache aktiv (ohne manuellen Klick)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = EmeraldSafe,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Ausgewählte Einzel-Apps werden via Shizuku automatisch bis ‚Cache leeren‘ bereinigt und überprüft; unten steht zusätzlich der systemweite Cache-Trim bereit.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFCBD5E1)
+                        )
+                    } else if (accessibilityActive) {
                         Text(
                             text = "Auto-Cache-Assistent aktiv",
                             style = MaterialTheme.typography.labelLarge,

@@ -94,7 +94,7 @@ class ShizukuResponseParserTest {
     @Test
     fun `parses diagnostic probe flags accurately`() {
         val probe = ShizukuBridge.parseServiceResponse(
-            "EXIT:0|SDK=37;RELEASE=17;UID=2000;CACHE_ONLY_FLAG=false;TRIM_CACHES=true;CACHE_ONLY_NOTE=UID_2000_BLOCKED_ON_API35;EXT_CACHE_ACCESS=true"
+            "EXIT:0|SDK=37;RELEASE=17;UID=2000;CACHE_ONLY_FLAG=false;TRIM_CACHES=true;CACHE_ONLY_NOTE=UID_2000_BLOCKED_ON_API35;EXT_CACHE_ACCESS=true;UI_AUTOMATOR=true"
         )
         assertTrue(probe.success)
         val flags = DiagnosticsEngine.parseProbeFlags(probe.output)
@@ -105,6 +105,7 @@ class ShizukuResponseParserTest {
         assertEquals("true", flags["TRIM_CACHES"])
         assertEquals("UID_2000_BLOCKED_ON_API35", flags["CACHE_ONLY_NOTE"])
         assertEquals("true", flags["EXT_CACHE_ACCESS"])
+        assertEquals("true", flags["UI_AUTOMATOR"])
     }
 
     @Test

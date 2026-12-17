@@ -29,6 +29,22 @@ interface ICleanDroidShellService {
     String clearExternalAppCache(String packageName) = 4;
 
     /**
+     * Opens Android App Details Settings for a validated non-protected package via `am start`.
+     */
+    String openAppDetailsSettings(String packageName) = 5;
+
+    /**
+     * Captures a verified Settings `uiautomator dump`, validates labels & bounds, and executes a single step
+     * ("OPEN_STORAGE", "SCROLL_DOWN", "CLICK_CLEAR_CACHE", or "INSPECT_CACHE_STATE").
+     */
+    String executeVerifiedSettingsCacheStep(String stepAction) = 6;
+
+    /**
+     * Brings CleanDroid Pro back to the foreground after an automated queue completes.
+     */
+    String bringCleanDroidToForeground() = 7;
+
+    /**
      * Cleanly terminates the bound Shizuku UserService process.
      */
     void destroy() = 16777114;

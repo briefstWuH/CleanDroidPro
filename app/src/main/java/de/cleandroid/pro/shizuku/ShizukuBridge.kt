@@ -39,6 +39,7 @@ data class ShizukuCapabilities(
     val cacheOnlySupported: Boolean = false,
     val trimCachesSupported: Boolean = false,
     val externalCacheSupported: Boolean = false,
+    val uiAutomationSupported: Boolean = false,
     val uid: Int = -1
 )
 
@@ -111,6 +112,7 @@ class ShizukuBridge(private val context: Context) {
 
     private val bindMutex = Mutex()
     private val probeMutex = Mutex()
+    private val uiAutomationMutex = Mutex()
     private val connectionLock = Any()
 
     @Volatile
@@ -286,11 +288,45 @@ class ShizukuBridge(private val context: Context) {
         executeOnBoundService { service -> service.trimSystemCaches(targetBytes) }
     }
 
+    suspend fun openAppDetailsSettings(
+        packageName: String,
+        excludedPackages: Set<String> = emptySet(),
+        managedProfilePackages: Set<String> = emptySet()
+    ): ShizukuExecutionResult = withContext(Dispatchers.IO) {
+        val validation = ShellCommandValidator.validatePackageForCacheClear(
+            packageName = packageName,
+            excludedPackages = excludedPackages,
+            managedProfilePackages = managedProfilePackages
+        )
+        if (validation is ShellCommandValidator.ValidationResult.Denied) {
+            return@withContext ShizukuExecutionResult(
+                success = false,
+                exitCode = 126,
+                output = validation.reason,
+                requiresNativeFallback = false
+            )
+        }
+        executeOnBoundService { service -> service.openAppDetailsSettings(packageName.trim()) }
+    }
+
+    suspend fun executeVerifiedSettingsCacheStep(stepAction: String): ShizukuExecutionResult =
+        withContext(Dispatchers.IO) {
+            uiAutomationMutex.withLock {
+                executeOnBoundService { service -> service.executeVerifiedSettingsCacheStep(stepAction) }
+            }
+        }
+
+    suspend fun bringCleanDroidToForeground(): ShizukuExecutionResult = withContext(Dispatchers.IO) {
+        executeOnBoundService { service -> service.bringCleanDroidToForeground() }
+    }
+
     fun isCacheOnlyKnownBlocked(): Boolean = _capabilities.value.let { it.probed && !it.cacheOnlySupported }
 
     fun isTrimCachesSupported(): Boolean = _capabilities.value.let { it.probed && it.trimCachesSupported }
 
     fun isExternalCacheSupported(): Boolean = _capabilities.value.let { it.probed && it.externalCacheSupported }
+
+    fun isUiAutomationSupported(): Boolean = _capabilities.value.let { it.probed && it.uiAutomationSupported }
 
     suspend fun ensureCapabilitiesProbed(): ShizukuCapabilities = withContext(Dispatchers.IO) {
         if (refreshConnectionState() != ShizukuConnectionState.CONNECTED_READY) {
@@ -324,6 +360,7 @@ class ShizukuBridge(private val context: Context) {
                 cacheOnlySupported = flags["CACHE_ONLY_FLAG"]?.toBooleanStrictOrNull() ?: false,
                 trimCachesSupported = flags["TRIM_CACHES"]?.toBooleanStrictOrNull() ?: false,
                 externalCacheSupported = flags["EXT_CACHE_ACCESS"]?.toBooleanStrictOrNull() ?: false,
+                uiAutomationSupported = flags["UI_AUTOMATOR"]?.toBooleanStrictOrNull() ?: false,
                 uid = flags["UID"]?.toIntOrNull() ?: -1
             )
         } else if (result.exitCode == 124 ||

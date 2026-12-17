@@ -128,6 +128,39 @@ class CleaningOrchestrator(
                         )
                     }
                 }
+
+                if (cacheGateway.isExternalCacheSupported()) {
+                    apps.asSequence()
+                        .filter { app ->
+                            !app.isSystemApp &&
+                                !app.isProtectedSystemPackage &&
+                                !app.isWorkProfileOrManaged &&
+                                !app.isExcluded &&
+                                app.cacheBytes >= ONE_CLICK_EXTERNAL_MIN_CACHE_BYTES
+                        }
+                        .sortedByDescending { it.cacheBytes }
+                        .take(MAX_ONE_CLICK_EXTERNAL_CACHE_APPS)
+                        .forEach { app ->
+                            val extValidation = ShellCommandValidator.validatePackageForCacheClear(
+                                packageName = app.packageName,
+                                excludedPackages = effectiveExcludedPackages,
+                                managedProfilePackages = managedPackages
+                            )
+                            if (extValidation is ShellCommandValidator.ValidationResult.Allowed) {
+                                actions.add(
+                                    DryRunAction(
+                                        actionId = UUID.randomUUID().toString(),
+                                        targetLabel = "${app.appName} (Ext.-Cache)",
+                                        targetPathOrPackage = app.packageName,
+                                        category = ScanCategory.APP_CACHE,
+                                        estimatedBytes = 0L,
+                                        method = CleaningMethod.SHIZUKU_EXTERNAL_CACHE,
+                                        skipReason = "Externer App-Cache (/Android/data) zusätzlich zu 'pm trim-caches'."
+                                    )
+                                )
+                            }
+                        }
+                }
             } else {
                 val sortedCacheApps = apps
                     .asSequence()
@@ -585,39 +618,52 @@ class CleaningOrchestrator(
                     if (ok) {
                         val (extFiles, extBytes) = ExternalAppCacheCleaner.parseOutput(output)
                         deletedFilesBytes += extBytes
-                        val remainingCache = runCatching {
-                            cacheGateway.measureAppCaches(listOf(pkg))[pkg]
-                        }.getOrNull()
-                        val hasSignificantRemainingCache = remainingCache?.let {
-                            it >= INTERNAL_CACHE_FALLBACK_THRESHOLD_BYTES
-                        } ?: (extBytes == 0L && action.estimatedBytes >= INTERNAL_CACHE_FALLBACK_THRESHOLD_BYTES)
-
-                        if (extBytes > 0L) {
+                        if (hasTrimCaches) {
                             succeeded++
-                            if (hasSignificantRemainingCache) {
+                            if (extBytes > 0L) {
+                                logs.add("OK [Shizuku Ext.-Cache]: $pkg ($extFiles Dateien, ${formatBytes(extBytes)} entfernt)")
+                            } else {
+                                logs.add("OK [Shizuku Ext.-Cache]: $pkg (bereits leer; interner Cache via pm trim-caches)")
+                            }
+                        } else {
+                            val remainingCache = runCatching {
+                                cacheGateway.measureAppCaches(listOf(pkg))[pkg]
+                            }.getOrNull()
+                            val hasSignificantRemainingCache = remainingCache?.let {
+                                it >= INTERNAL_CACHE_FALLBACK_THRESHOLD_BYTES
+                            } ?: (extBytes == 0L && action.estimatedBytes >= INTERNAL_CACHE_FALLBACK_THRESHOLD_BYTES)
+
+                            if (extBytes > 0L) {
+                                succeeded++
+                                if (hasSignificantRemainingCache) {
+                                    fallbackPackages.add(pkg)
+                                    logs.add(
+                                        "OK [Shizuku Ext.-Cache]: $pkg ($extFiles Dateien, ${formatBytes(extBytes)} entfernt; " +
+                                            "verbleibender interner Cache über Android App-Info)"
+                                    )
+                                } else {
+                                    logs.add("OK [Shizuku Ext.-Cache]: $pkg ($extFiles Dateien, ${formatBytes(extBytes)} entfernt)")
+                                }
+                            } else if (hasSignificantRemainingCache) {
                                 fallbackPackages.add(pkg)
                                 logs.add(
-                                    "OK [Shizuku Ext.-Cache]: $pkg ($extFiles Dateien, ${formatBytes(extBytes)} entfernt; " +
-                                        "verbleibender interner Cache über Android App-Info)"
+                                    "NATIVER DIALOG [Interner Cache]: $pkg (kein externer Cache; interner Cache über Android App-Info oder 'pm trim-caches' leeren)"
                                 )
                             } else {
-                                logs.add("OK [Shizuku Ext.-Cache]: $pkg ($extFiles Dateien, ${formatBytes(extBytes)} entfernt)")
+                                succeeded++
+                                logs.add("OK [Shizuku Ext.-Cache]: $pkg (bereits leer)")
                             }
-                        } else if (hasSignificantRemainingCache) {
-                            fallbackPackages.add(pkg)
-                            logs.add(
-                                "NATIVER DIALOG [Interner Cache]: $pkg (kein externer Cache; interner Cache über Android App-Info oder 'pm trim-caches' leeren)"
-                            )
-                        } else {
-                            succeeded++
-                            logs.add("OK [Shizuku Ext.-Cache]: $pkg (bereits leer)")
                         }
                     } else {
                         failed++
-                        fallbackPackages.add(pkg)
-                        logs.add("FALLBACK [Ext.-Cache]: $pkg -> $output")
+                        if (!hasTrimCaches) {
+                            fallbackPackages.add(pkg)
+                            logs.add("FALLBACK [Ext.-Cache]: $pkg -> $output")
+                        } else {
+                            logs.add("FEHLER [Ext.-Cache]: $pkg -> $output")
+                        }
                     }
-                    delay(SHIZUKU_PACING_DELAY_MS)
+                    delay(if (hasTrimCaches) TRIM_EXTERNAL_PACING_DELAY_MS else SHIZUKU_PACING_DELAY_MS)
                 }
 
                 CleaningMethod.SHIZUKU_TRIM_CACHES -> {
@@ -973,9 +1019,12 @@ class CleaningOrchestrator(
 
     private companion object {
         const val ONE_CLICK_FALLBACK_MIN_CACHE_BYTES = 1_048_576L
+        const val ONE_CLICK_EXTERNAL_MIN_CACHE_BYTES = 5L * 1024L * 1024L
+        const val MAX_ONE_CLICK_EXTERNAL_CACHE_APPS = 30
         const val INTERNAL_CACHE_FALLBACK_THRESHOLD_BYTES = 512L * 1024L
         const val SHIZUKU_CIRCUIT_BREAKER_THRESHOLD = 2
         const val SHIZUKU_PACING_DELAY_MS = 120L
+        const val TRIM_EXTERNAL_PACING_DELAY_MS = 20L
         const val TRIM_CACHES_SETTLE_DELAY_MS = 300L
 
         val PROTECTED_SYSTEM_PREFIXES = listOf(

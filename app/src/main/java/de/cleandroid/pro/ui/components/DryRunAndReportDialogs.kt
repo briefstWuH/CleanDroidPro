@@ -89,7 +89,9 @@ fun DryRunReviewDialog(
     val hasExternalCacheActions = remember(selectedActions) {
         selectedActions.any { it.method == CleaningMethod.SHIZUKU_EXTERNAL_CACHE }
     }
-    val hasAutoAssistedActions = accessibilityActive && (hasFallbackActions || hasExternalCacheActions)
+    val hasAutoAssistedActions =
+        (shizukuCapabilities.uiAutomationSupported || accessibilityActive) &&
+            (hasFallbackActions || hasExternalCacheActions)
     val allSelectedAreNativeFallback = remember(selectedActions) {
         selectedActions.isNotEmpty() &&
             selectedActions.all { it.method == CleaningMethod.NATIVE_ANDROID_FALLBACK }
@@ -130,7 +132,11 @@ fun DryRunReviewDialog(
 
                 if (hasAutoAssistedActions) {
                     Text(
-                        text = "Auto-Cache-Assistent aktiv: CleanDroid öffnet automatisch ‚Speicher & Cache‘ → ‚Cache leeren‘ für jede gewählte App und kehrt zurück.",
+                        text = if (shizukuCapabilities.uiAutomationSupported) {
+                            "Shizuku Auto-Cache aktiv: CleanDroid öffnet automatisch ‚Speicher & Cache‘ → ‚Cache leeren‘ für jede gewählte App, wartet auf 0 B und kehrt zurück."
+                        } else {
+                            "Auto-Cache-Assistent aktiv: CleanDroid öffnet automatisch ‚Speicher & Cache‘ → ‚Cache leeren‘ für jede gewählte App und kehrt zurück."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = EmeraldSafe
                     )
@@ -562,7 +568,9 @@ fun ExecutionReportDialog(
                                     )
                                 }
 
-                                if (accessibilityActive && onStartAccessibilityAutoClean != null) {
+                                val shizukuAutoActive = shizukuState == ShizukuConnectionState.CONNECTED_READY &&
+                                    shizukuCapabilities.uiAutomationSupported
+                                if ((shizukuAutoActive || accessibilityActive) && onStartAccessibilityAutoClean != null) {
                                     Button(
                                         onClick = { onStartAccessibilityAutoClean(fallbackPackages) },
                                         modifier = Modifier.fillMaxWidth(),

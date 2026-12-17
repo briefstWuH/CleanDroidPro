@@ -158,6 +158,7 @@ class DiagnosticsEngine(
         val cacheOnlySupported = probeFlags["CACHE_ONLY_FLAG"]?.toBooleanStrictOrNull()
         val trimCachesSupported = probeFlags["TRIM_CACHES"]?.toBooleanStrictOrNull()
         val extCacheSupported = probeFlags["EXT_CACHE_ACCESS"]?.toBooleanStrictOrNull() ?: false
+        val uiAutomationSupported = probeFlags["UI_AUTOMATOR"]?.toBooleanStrictOrNull() ?: false
 
         val shizukuModesPassed = shizukuState == ShizukuConnectionState.CONNECTED_READY &&
             probe?.success == true &&
@@ -172,7 +173,8 @@ class DiagnosticsEngine(
                         when {
                             cacheOnlySupported == false && trimCachesSupported == true ->
                                 "Verbunden – Android 15+ (inkl. Android 17) blockiert '--cache-only' für Shizuku UID 2000; " +
-                                    "'pm trim-caches'${if (extCacheSupported) " + externer App-Cache-Clean" else ""} via Shizuku werden automatisch genutzt. " +
+                                    "'pm trim-caches'${if (extCacheSupported) " + externer App-Cache-Clean" else ""}" +
+                                    "${if (uiAutomationSupported) " + Shizuku UI-Automator für Einzel-Apps aktiv" else ""} via Shizuku werden automatisch genutzt. " +
                                     "Probe: ${probe?.output ?: "keine Probe-Ausgabe"}"
                             cacheOnlySupported == false ->
                                 "Verbunden, aber '--cache-only' und 'pm trim-caches' nicht verfügbar (${probe?.output ?: "keine Probe-Ausgabe"})."
@@ -189,7 +191,11 @@ class DiagnosticsEngine(
                     shizukuState != ShizukuConnectionState.CONNECTED_READY ->
                         "Shizuku per Wireless Debugging starten oder nativen Bereinigungsdialog verwenden."
                     cacheOnlySupported == false && trimCachesSupported == true ->
-                        "One-Click nutzt automatisch 'pm trim-caches'; einzelne interne App-Caches öffnen bei Bedarf den Android App-Info-Dialog."
+                        if (uiAutomationSupported) {
+                            "One-Click nutzt 'pm trim-caches' + Ext.-Cache; ausgewählte Einzel-Apps werden via Shizuku UI-Automator ohne manuellen Klick geleert."
+                        } else {
+                            "One-Click nutzt automatisch 'pm trim-caches'; einzelne interne App-Caches öffnen bei Bedarf den Android App-Info-Dialog."
+                        }
                     !shizukuModesPassed ->
                         "Nativen Bereinigungsdialog als Fallback verwenden, da kein Shizuku-Cache-Modus bestätigt wurde."
                     else -> null
