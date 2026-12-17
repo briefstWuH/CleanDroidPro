@@ -125,6 +125,17 @@ object CacheClearAccessibilityMatcher {
         "media-auswahl"
     )
 
+    private val STORAGE_METRICS_MARKERS = listOf(
+        "belegter speicherplatz",
+        "app-größe",
+        "app größe",
+        "nutzerdaten",
+        "benutzerdaten",
+        "storage used",
+        "app size",
+        "user data"
+    )
+
     private val ZERO_BYTES_REGEX =
         Regex("^0([.,]0+)?\\s*(b|byte|bytes|kb|kib|mb|mib|gb|gib)$")
 
@@ -357,6 +368,34 @@ object CacheClearAccessibilityMatcher {
         findClearCacheButton(nodes) !is ClearCacheMatch.NotFound -> SettingsScreenType.STORAGE_CACHE
         findStorageAndCacheRow(nodes) != null -> SettingsScreenType.APP_INFO
         else -> SettingsScreenType.UNKNOWN
+    }
+
+    fun isStorageMetricsScreen(nodes: List<UiNodeSnapshot>): Boolean {
+        if (nodes.isEmpty()) return false
+        val matchedMarkers = HashSet<String>(4)
+        for (node in nodes) {
+            val combined = "${normalizeLabel(node.text)}\n${normalizeLabel(node.contentDescription)}"
+            for (marker in STORAGE_METRICS_MARKERS) {
+                if (combined.contains(marker)) {
+                    matchedMarkers.add(marker)
+                    if (matchedMarkers.size >= 2) return true
+                }
+            }
+        }
+        return false
+    }
+
+    fun isSafeClearCacheText(text: String, contentDescription: String = ""): Boolean {
+        val normText = normalizeLabel(text)
+        val normDesc = normalizeLabel(contentDescription)
+        if (CLEAR_CACHE_FORBIDDEN_SUBSTRINGS.any { normText.contains(it) || normDesc.contains(it) }) {
+            return false
+        }
+        if (normText in CLEAR_CACHE_LABELS || normDesc in CLEAR_CACHE_LABELS) {
+            return true
+        }
+        return splitNormalizedLines(text).any { it in CLEAR_CACHE_LABELS } ||
+            splitNormalizedLines(contentDescription).any { it in CLEAR_CACHE_LABELS }
     }
 
     private fun findStorageRowForLabelSet(

@@ -502,4 +502,28 @@ class CacheClearAccessibilityMatcherTest {
             CacheClearAccessibilityMatcher.findClearCacheButton(hop0ChildPillNodes)
         )
     }
+
+    @Test
+    fun `isStorageMetricsScreen identifies Android 17 Speicher screen even without buttons and isSafeClearCacheText guards labels`() {
+        val storageScreenWithoutButtons = listOf(
+            UiNodeSnapshot(1, "Belegter Speicherplatz", "", "", false, true, null),
+            UiNodeSnapshot(2, "App-Größe", "", "", false, true, null),
+            UiNodeSnapshot(3, "Nutzerdaten", "", "", false, true, null),
+            UiNodeSnapshot(4, "Cache", "", "", false, true, null)
+        )
+        assertTrue(CacheClearAccessibilityMatcher.isStorageMetricsScreen(storageScreenWithoutButtons))
+
+        val appInfoNodes = listOf(
+            UiNodeSnapshot(1, "Speicher & Cache", "", "", true, true, null),
+            UiNodeSnapshot(2, "Mobile Datennutzung", "", "", true, true, null)
+        )
+        assertFalse(CacheClearAccessibilityMatcher.isStorageMetricsScreen(appInfoNodes))
+
+        assertTrue(CacheClearAccessibilityMatcher.isSafeClearCacheText("Cache leeren"))
+        assertTrue(CacheClearAccessibilityMatcher.isSafeClearCacheText("Clear cache"))
+        assertFalse(CacheClearAccessibilityMatcher.isSafeClearCacheText("Speicherinhalt löschen"))
+        assertFalse(CacheClearAccessibilityMatcher.isSafeClearCacheText("Speicherplatz verwalten"))
+        assertFalse(CacheClearAccessibilityMatcher.isSafeClearCacheText("Daten löschen"))
+        assertFalse(CacheClearAccessibilityMatcher.isSafeClearCacheText("Clear storage"))
+    }
 }

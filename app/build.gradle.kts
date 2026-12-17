@@ -13,8 +13,8 @@ android {
         applicationId = "de.cleandroid.pro"
         minSdk = 34
         targetSdk = 35
-        versionCode = 30
-        versionName = "2.0.6"
+        versionCode = 31
+        versionName = "2.0.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
