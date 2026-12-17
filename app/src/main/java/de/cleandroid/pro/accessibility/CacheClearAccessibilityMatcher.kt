@@ -1,6 +1,7 @@
 package de.cleandroid.pro.accessibility
 
 import java.util.Locale
+import kotlin.math.abs
 
 data class UiNodeSnapshot(
     val id: Int,
@@ -10,8 +11,16 @@ data class UiNodeSnapshot(
     val isClickable: Boolean,
     val isEnabled: Boolean,
     val parentId: Int?,
-    val subtreeTexts: List<String> = emptyList()
-)
+    val subtreeTexts: List<String> = emptyList(),
+    val boundsLeft: Int = 0,
+    val boundsTop: Int = 0,
+    val boundsRight: Int = 0,
+    val boundsBottom: Int = 0
+) {
+    val hasBounds: Boolean get() = boundsRight > boundsLeft && boundsBottom > boundsTop
+    val centerX: Int get() = (boundsLeft + boundsRight) / 2
+    val width: Int get() = (boundsRight - boundsLeft).coerceAtLeast(0)
+}
 
 enum class SettingsScreenType {
     APP_INFO,
@@ -98,6 +107,28 @@ object CacheClearAccessibilityMatcher {
         "calculating"
     )
 
+    private val CACHE_ROW_LABELS = setOf(
+        "cache"
+    )
+
+    private val METRIC_OTHER_HEADERS = listOf(
+        "app-größe",
+        "app größe",
+        "app size",
+        "nutzerdaten",
+        "benutzerdaten",
+        "user data",
+        "insgesamt",
+        "total",
+        "media-auswahl"
+    )
+
+    private val ZERO_BYTES_REGEX =
+        Regex("^0([.,]0+)?\\s*(b|byte|bytes|kb|kib|mb|mib|gb|gib)$")
+
+    private val NON_ZERO_BYTES_REGEX =
+        Regex("^([1-9]\\d*([.,]\\d+)?|0[.,]0*[1-9]\\d*)\\s*(b|byte|bytes|kb|kib|mb|mib|gb|gib)$")
+
     fun normalizeLabel(raw: String): String =
         raw.trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
 
@@ -119,33 +150,192 @@ object CacheClearAccessibilityMatcher {
     fun findClearCacheButton(nodes: List<UiNodeSnapshot>): ClearCacheMatch {
         if (nodes.isEmpty()) return ClearCacheMatch.NotFound
         val nodesById = nodes.associateBy { it.id }
+        val childrenByParent = nodes.filter { it.parentId != null }.groupBy { it.parentId!! }
 
-        for (node in nodes) {
-            if (!matchesClearCacheLabel(node)) continue
-            if (containsForbidden(node, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = false)) {
-                continue
-            }
+        val candidateLabels = nodes.filter { node ->
+            matchesClearCacheLabel(node) &&
+                !containsForbidden(node, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = false)
+        }
+        if (candidateLabels.isEmpty()) return ClearCacheMatch.NotFound
 
-            val clickableTarget = findNearestClickable(node, nodesById, maxHops = 4)
-            if (clickableTarget == null) {
-                if (!node.isEnabled &&
-                    !containsForbidden(node, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = true)
-                ) {
-                    return ClearCacheMatch.DisabledAlreadyEmpty
-                }
-                continue
-            }
+        // Strategy 1: matched label itself or a safe clickable ancestor (standard Button / Row).
+        for (node in candidateLabels) {
+            val clickableTarget = findNearestClickable(node, nodesById, maxHops = 4) ?: continue
             if (containsForbidden(clickableTarget, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = true)) {
                 continue
             }
-
             return if (node.isEnabled && clickableTarget.isEnabled) {
                 ClearCacheMatch.Clickable(clickableTarget.id)
             } else {
                 ClearCacheMatch.DisabledAlreadyEmpty
             }
         }
+
+        // Strategy 2: Material 3 Expressive dedicated Column holding 1 sibling clickable pill + "Cache leeren".
+        for (node in candidateLabels) {
+            var container = node.parentId?.let { nodesById[it] }
+            var hop = 1
+            while (container != null && hop <= 2) {
+                if (!containsForbidden(container, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = true)) {
+                    val descendants = collectDescendants(container.id, childrenByParent)
+                        .filter { it.id != node.id }
+                    val safeClickablePills = descendants.filter { desc ->
+                        desc.isClickable &&
+                            !containsForbidden(desc, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = true)
+                    }
+                    if (safeClickablePills.size == 1) {
+                        val pill = safeClickablePills.single()
+                        return if (node.isEnabled && pill.isEnabled) {
+                            ClearCacheMatch.Clickable(pill.id)
+                        } else {
+                            ClearCacheMatch.DisabledAlreadyEmpty
+                        }
+                    }
+                }
+                container = container.parentId?.let { nodesById[it] }
+                hop++
+            }
+        }
+
+        // Strategy 3: Flat ConstraintLayout spatial match — clickable icon pill directly above "Cache leeren".
+        val forbiddenNodesWithBounds = nodes.filter {
+            it.hasBounds && containsForbidden(it, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = false)
+        }
+        for (node in candidateLabels) {
+            if (!node.hasBounds) continue
+            val maxAlignDelta = maxOf(node.width / 2 + 40, 140)
+            fun isSpatiallyAlignedPill(pill: UiNodeSnapshot): Boolean =
+                pill.id != node.id &&
+                    pill.hasBounds &&
+                    !containsForbidden(pill, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = true) &&
+                    (
+                        (normalizeLabel(pill.text).isEmpty() && normalizeLabel(pill.contentDescription).isEmpty()) ||
+                            matchesClearCacheLabel(pill)
+                        ) &&
+                    abs(pill.centerX - node.centerX) <= maxAlignDelta &&
+                    pill.boundsTop < node.boundsTop &&
+                    pill.boundsBottom <= node.boundsBottom &&
+                    (node.boundsTop - pill.boundsBottom) <= 260 &&
+                    forbiddenNodesWithBounds.all { fNode ->
+                        abs(pill.centerX - fNode.centerX) >= 150 &&
+                            abs(pill.centerX - node.centerX) + 100 < abs(pill.centerX - fNode.centerX)
+                    }
+
+            val spatialMatches = nodes.filter { pill -> pill.isClickable && isSpatiallyAlignedPill(pill) }
+            if (spatialMatches.size == 1) {
+                val pill = spatialMatches.single()
+                return if (node.isEnabled && pill.isEnabled) {
+                    ClearCacheMatch.Clickable(pill.id)
+                } else {
+                    ClearCacheMatch.DisabledAlreadyEmpty
+                }
+            }
+            if (spatialMatches.isEmpty() && nodes.any { pill -> !pill.isEnabled && isSpatiallyAlignedPill(pill) }) {
+                return ClearCacheMatch.DisabledAlreadyEmpty
+            }
+        }
+
+        // Fallback: disabled Compose button or non-clickable disabled sibling pill in a safe container.
+        for (node in candidateLabels) {
+            if (!node.isEnabled &&
+                !containsForbidden(node, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = true)
+            ) {
+                return ClearCacheMatch.DisabledAlreadyEmpty
+            }
+            val directParent = node.parentId?.let { nodesById[it] }
+            if (directParent != null &&
+                !containsForbidden(directParent, CLEAR_CACHE_FORBIDDEN_SUBSTRINGS, includeSubtree = true)
+            ) {
+                val siblings = childrenByParent[directParent.id].orEmpty().filter { it.id != node.id }
+                if (siblings.isNotEmpty() && siblings.all { !it.isClickable } && siblings.any { !it.isEnabled }) {
+                    return ClearCacheMatch.DisabledAlreadyEmpty
+                }
+            }
+        }
+
         return ClearCacheMatch.NotFound
+    }
+
+    fun parseDisplayedZeroBytes(raw: String): Boolean? {
+        val norm = normalizeLabel(raw)
+        if (norm.isEmpty()) return null
+        return when {
+            ZERO_BYTES_REGEX.matches(norm) -> true
+            NON_ZERO_BYTES_REGEX.matches(norm) -> false
+            else -> null
+        }
+    }
+
+    /**
+     * Reads the displayed "Cache" row byte value on the Settings Storage screen:
+     * returns `true` for 0 B / 0 KB / 0,00 B, `false` for non-zero (e.g. 233 MB), or `null` if computing/absent.
+     */
+    fun readDisplayedCacheZero(nodes: List<UiNodeSnapshot>): Boolean? {
+        if (nodes.isEmpty()) return null
+        val nodesById = nodes.associateBy { it.id }
+        val childrenByParent = nodes.filter { it.parentId != null }.groupBy { it.parentId!! }
+
+        // 1. Compose-merged node: e.g. "Cache\n233 MB" or "Cache\n0 B"
+        for (node in nodes) {
+            val textLines = splitNormalizedLines(node.text)
+            val descLines = splitNormalizedLines(node.contentDescription)
+            val lines = when {
+                textLines.firstOrNull() in CACHE_ROW_LABELS -> textLines
+                descLines.firstOrNull() in CACHE_ROW_LABELS -> descLines
+                else -> emptyList()
+            }
+            if (lines.size >= 2 &&
+                lines.none { line -> METRIC_OTHER_HEADERS.any { header -> line.contains(header) } }
+            ) {
+                for (valueLine in lines.drop(1)) {
+                    parseDisplayedZeroBytes(valueLine)?.let { return it }
+                }
+            }
+        }
+
+        // 2. Separate TextView("Cache") + sibling TextView("233 MB" / "0 B") in a row container
+        for (node in nodes) {
+            val isExactCacheLabel = normalizeLabel(node.text) in CACHE_ROW_LABELS ||
+                normalizeLabel(node.contentDescription) in CACHE_ROW_LABELS
+            if (!isExactCacheLabel) continue
+
+            val parent = node.parentId?.let { nodesById[it] } ?: continue
+            val siblings = childrenByParent[parent.id].orEmpty().filter { it.id != node.id }
+            val candidateTexts = buildList {
+                siblings.forEach { sib ->
+                    if (sib.text.isNotBlank()) add(sib.text)
+                    if (sib.contentDescription.isNotBlank()) add(sib.contentDescription)
+                }
+                addAll(parent.subtreeTexts)
+            }
+
+            val hasOtherRowHeader = candidateTexts.any { rawText ->
+                val norm = normalizeLabel(rawText)
+                METRIC_OTHER_HEADERS.any { header -> norm.contains(header) }
+            }
+            if (hasOtherRowHeader) continue
+
+            for (rawValue in candidateTexts) {
+                parseDisplayedZeroBytes(rawValue)?.let { return it }
+            }
+        }
+
+        return null
+    }
+
+    private fun collectDescendants(
+        rootId: Int,
+        childrenByParent: Map<Int, List<UiNodeSnapshot>>
+    ): List<UiNodeSnapshot> {
+        val result = ArrayList<UiNodeSnapshot>()
+        val queue = ArrayDeque<UiNodeSnapshot>()
+        childrenByParent[rootId].orEmpty().forEach { queue.add(it) }
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            result.add(current)
+            childrenByParent[current.id].orEmpty().forEach { queue.add(it) }
+        }
+        return result
     }
 
     fun findStorageAndCacheRow(nodes: List<UiNodeSnapshot>): Int? {

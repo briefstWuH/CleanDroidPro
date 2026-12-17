@@ -1,16 +1,21 @@
 package de.cleandroid.pro.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.app.usage.StorageStatsManager
 import android.content.Intent
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
+import android.os.storage.StorageManager
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import de.cleandroid.pro.MainActivity
+import de.cleandroid.pro.util.PermissionHelper
 
 /**
  * Optional, strictly offline AccessibilityService scoped to `com.android.settings`.
@@ -37,6 +42,9 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
     private var clickedClearAtMs: Long = 0L
     private var scrolledOnce: Boolean = false
     private var retriedOpenStorage: Boolean = false
+    private var retriedClickClear: Boolean = false
+    private var preClickCacheBytes: Long? = null
+    private var stableLowStatTicks: Int = 0
 
     private val processRunnable = Runnable { processCurrentWindow() }
 
@@ -108,6 +116,9 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
         clickedClearAtMs = 0L
         scrolledOnce = false
         retriedOpenStorage = false
+        retriedClickClear = false
+        preClickCacheBytes = null
+        stableLowStatTicks = 0
     }
 
     private fun beginAppWatchdog() {
@@ -136,6 +147,9 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             clickedClearAtMs = 0L
             scrolledOnce = false
             retriedOpenStorage = false
+            retriedClickClear = false
+            preClickCacheBytes = null
+            stableLowStatTicks = 0
             beginAppWatchdog()
         }
 
@@ -188,13 +202,21 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                     is ClearCacheMatch.Clickable -> {
                         val target = nodeMap[match.targetNodeId]
                         if (target != null && target.isEnabled &&
-                            (target.isClickable || target.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }) &&
-                            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                            (target.isClickable || target.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK })
                         ) {
-                            AccessibilityCacheAutomationBus.appendDiagnostic("AUTO-STEP ($currentPkg): Cache leeren angetippt")
-                            step = Step.VERIFY_CLEARED
-                            clickedClearAtMs = now
-                            scheduleProcess(SHORT_POLL_MS)
+                            preClickCacheBytes = readCurrentCacheBytes(currentPkg)
+                            if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                AccessibilityCacheAutomationBus.appendDiagnostic(
+                                    "AUTO-STEP ($currentPkg): Cache leeren angetippt (targetId=${match.targetNodeId})"
+                                )
+                                step = Step.VERIFY_CLEARED
+                                clickedClearAtMs = now
+                                retriedClickClear = false
+                                stableLowStatTicks = 0
+                                scheduleProcess(SHORT_POLL_MS)
+                            } else {
+                                scheduleProcess(RETRY_POLL_MS)
+                            }
                         } else {
                             scheduleProcess(RETRY_POLL_MS)
                         }
@@ -202,8 +224,14 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
 
                     is ClearCacheMatch.DisabledAlreadyEmpty -> {
                         val computing = CacheClearAccessibilityMatcher.isComputingStorage(snapshots)
-                        val settled = !computing && (now - storageScreenEnteredAtMs) >= EMPTY_SETTLE_MS
+                        val displayedZero = CacheClearAccessibilityMatcher.readDisplayedCacheZero(snapshots)
+                        val settled = !computing &&
+                            (now - storageScreenEnteredAtMs) >= EMPTY_SETTLE_MS &&
+                            displayedZero != false
                         if (settled) {
+                            AccessibilityCacheAutomationBus.appendDiagnostic(
+                                "AUTO-VERIFIED ($currentPkg): Cache bereits leer (uiZero=$displayedZero)"
+                            )
                             advanceAfterOutcome(currentPkg, AccessibilityCacheAutomationBus.PackageOutcome.ALREADY_EMPTY)
                         } else {
                             scheduleProcess(SHORT_POLL_MS)
@@ -226,12 +254,77 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             Step.VERIFY_CLEARED -> {
                 val match = CacheClearAccessibilityMatcher.findClearCacheButton(snapshots)
                 val computing = CacheClearAccessibilityMatcher.isComputingStorage(snapshots)
-                val verifiedEmpty = match is ClearCacheMatch.DisabledAlreadyEmpty && !computing
+                val displayedZero = CacheClearAccessibilityMatcher.readDisplayedCacheZero(snapshots)
                 val elapsedAfterClick = now - clickedClearAtMs
-                if (verifiedEmpty || elapsedAfterClick >= VERIFY_AFTER_CLICK_MS) {
-                    advanceAfterOutcome(currentPkg, AccessibilityCacheAutomationBus.PackageOutcome.CLEARED)
+                val liveCacheBytes = readCurrentCacheBytes(currentPkg)
+
+                val statZeroOrDropped = liveCacheBytes != null && (
+                    liveCacheBytes <= VERIFIED_EMPTY_STAT_THRESHOLD_BYTES ||
+                        (
+                            preClickCacheBytes != null &&
+                                preClickCacheBytes!! >= SIGNIFICANT_CACHE_THRESHOLD_BYTES &&
+                                liveCacheBytes <= preClickCacheBytes!! / 10L
+                            )
+                    )
+                if (statZeroOrDropped) {
+                    stableLowStatTicks++
                 } else {
-                    scheduleProcess(SHORT_POLL_MS)
+                    stableLowStatTicks = 0
+                }
+
+                val buttonDisabledSettled = match is ClearCacheMatch.DisabledAlreadyEmpty &&
+                    (displayedZero != false || elapsedAfterClick >= DISABLED_UI_REFRESH_GRACE_MS)
+
+                val isConfirmedEmpty = !computing &&
+                    elapsedAfterClick >= MIN_VERIFY_SETTLE_MS &&
+                    (
+                        displayedZero == true ||
+                            buttonDisabledSettled ||
+                            (stableLowStatTicks >= 2 && displayedZero != false)
+                        )
+
+                when {
+                    isConfirmedEmpty -> {
+                        AccessibilityCacheAutomationBus.appendDiagnostic(
+                            "AUTO-VERIFIED ($currentPkg): Cache sicher leer (uiZero=$displayedZero, liveBytes=${liveCacheBytes ?: -1})"
+                        )
+                        advanceAfterOutcome(currentPkg, AccessibilityCacheAutomationBus.PackageOutcome.CLEARED)
+                    }
+
+                    elapsedAfterClick >= VERIFY_MAX_WAIT_MS -> {
+                        val reduced = displayedZero == true ||
+                            match is ClearCacheMatch.DisabledAlreadyEmpty ||
+                            (preClickCacheBytes != null && liveCacheBytes != null && liveCacheBytes < preClickCacheBytes!!)
+                        if (reduced) {
+                            AccessibilityCacheAutomationBus.appendDiagnostic(
+                                "AUTO-VERIFIED ($currentPkg): Cache reduziert (uiZero=$displayedZero, liveBytes=${liveCacheBytes ?: -1})"
+                            )
+                            advanceAfterOutcome(currentPkg, AccessibilityCacheAutomationBus.PackageOutcome.CLEARED)
+                        } else {
+                            AccessibilityCacheAutomationBus.appendDiagnostic(collectSanitizedWatchdogDiagnostic())
+                            advanceAfterOutcome(currentPkg, AccessibilityCacheAutomationBus.PackageOutcome.FAILED)
+                        }
+                    }
+
+                    !retriedClickClear &&
+                        !computing &&
+                        elapsedAfterClick >= RETRY_CLICK_AFTER_MS &&
+                        match is ClearCacheMatch.Clickable &&
+                        displayedZero != true -> {
+                        val target = nodeMap[match.targetNodeId]
+                        if (target != null && target.isEnabled &&
+                            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        ) {
+                            retriedClickClear = true
+                            clickedClearAtMs = now
+                            AccessibilityCacheAutomationBus.appendDiagnostic(
+                                "AUTO-RETRY ($currentPkg): Cache leeren erneut angetippt"
+                            )
+                        }
+                        scheduleProcess(SHORT_POLL_MS)
+                    }
+
+                    else -> scheduleProcess(SHORT_POLL_MS)
                 }
             }
         }
@@ -254,6 +347,9 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             clickedClearAtMs = 0L
             scrolledOnce = false
             retriedOpenStorage = false
+            retriedClickClear = false
+            preClickCacheBytes = null
+            stableLowStatTicks = 0
             beginAppWatchdog()
 
             runCatching {
@@ -332,7 +428,28 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             .distinct()
             .take(8)
             .joinToString(" | ")
-        return "AUTO-TIMEOUT ($activePackageName): step=${step.name}, activePkg=$activePkg, screen=${screenType.name}, clickables=[$sampleLabels]"
+        val cacheNodes = snapshots
+            .asSequence()
+            .filter { snap ->
+                snap.text.contains("cache", ignoreCase = true) ||
+                    snap.contentDescription.contains("cache", ignoreCase = true)
+            }
+            .take(4)
+            .joinToString("; ") { snap ->
+                "id=${snap.id},p=${snap.parentId},clk=${snap.isClickable},en=${snap.isEnabled},b=${snap.boundsLeft}..${snap.boundsRight}x${snap.boundsTop}..${snap.boundsBottom}"
+            }
+        return "AUTO-TIMEOUT ($activePackageName): step=${step.name}, activePkg=$activePkg, screen=${screenType.name}, clickables=[$sampleLabels], cacheNodes=[$cacheNodes]"
+    }
+
+    private fun readCurrentCacheBytes(packageName: String): Long? {
+        if (!PermissionHelper.hasUsageStatsPermission(this)) return null
+        val ssm = getSystemService(StorageStatsManager::class.java) ?: return null
+        val user = Process.myUserHandle() ?: return null
+        return runCatching {
+            ssm.queryStatsForPackage(StorageManager.UUID_DEFAULT, packageName, user)
+                .cacheBytes
+                .coerceAtLeast(0L)
+        }.getOrNull()
     }
 
     private fun captureTree(
@@ -342,6 +459,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
         val nodeMap = HashMap<Int, AccessibilityNodeInfo>(64)
         val queue = ArrayDeque<Triple<AccessibilityNodeInfo, Int?, Int>>()
         queue.add(Triple(root, null, 0))
+        val boundsRect = Rect()
 
         while (queue.isNotEmpty() && rawNodes.size < MAX_CAPTURE_NODES) {
             val (node, parentId, depth) = queue.removeFirst()
@@ -351,6 +469,7 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             val viewId = node.viewIdResourceName.orEmpty()
             val isNodeClickable = node.isClickable ||
                 node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+            node.getBoundsInScreen(boundsRect)
             rawNodes.add(
                 TempCapturedNode(
                     id = id,
@@ -359,7 +478,11 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                     contentDescription = desc,
                     viewIdResourceName = viewId,
                     isClickable = isNodeClickable,
-                    isEnabled = node.isEnabled
+                    isEnabled = node.isEnabled,
+                    boundsLeft = boundsRect.left,
+                    boundsTop = boundsRect.top,
+                    boundsRight = boundsRect.right,
+                    boundsBottom = boundsRect.bottom
                 )
             )
             nodeMap[id] = node
@@ -383,11 +506,13 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
             var hops = 0
             while (ancId != null && hops < MAX_CAPTURE_DEPTH) {
                 val anc = rawNodes[ancId]
-                if (anc.isClickable) {
-                    val list = subtreeTextsByNode[anc.id]
-                        ?: ArrayList<String>(4).also { subtreeTextsByNode[anc.id] = it }
-                    if (labelText.isNotEmpty()) list.add(labelText)
-                    if (labelDesc.isNotEmpty() && labelDesc != labelText) list.add(labelDesc)
+                val list = subtreeTextsByNode[anc.id]
+                    ?: ArrayList<String>(4).also { subtreeTextsByNode[anc.id] = it }
+                if (list.size < MAX_SUBTREE_TEXTS_PER_NODE && labelText.isNotEmpty()) {
+                    list.add(labelText)
+                }
+                if (list.size < MAX_SUBTREE_TEXTS_PER_NODE && labelDesc.isNotEmpty() && labelDesc != labelText) {
+                    list.add(labelDesc)
                 }
                 ancId = anc.parentId
                 hops++
@@ -403,7 +528,11 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
                 isClickable = item.isClickable,
                 isEnabled = item.isEnabled,
                 parentId = item.parentId,
-                subtreeTexts = subtreeTextsByNode[item.id].orEmpty()
+                subtreeTexts = subtreeTextsByNode[item.id].orEmpty(),
+                boundsLeft = item.boundsLeft,
+                boundsTop = item.boundsTop,
+                boundsRight = item.boundsRight,
+                boundsBottom = item.boundsBottom
             )
         }
         return snapshots to nodeMap
@@ -435,13 +564,18 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
         val contentDescription: String,
         val viewIdResourceName: String,
         val isClickable: Boolean,
-        val isEnabled: Boolean
+        val isEnabled: Boolean,
+        val boundsLeft: Int,
+        val boundsTop: Int,
+        val boundsRight: Int,
+        val boundsBottom: Int
     )
 
     companion object {
         private const val SETTINGS_PACKAGE = "com.android.settings"
         private const val MAX_CAPTURE_NODES = 300
         private const val MAX_CAPTURE_DEPTH = 14
+        private const val MAX_SUBTREE_TEXTS_PER_NODE = 24
         private const val EVENT_DEBOUNCE_MS = 70L
         private const val NEXT_APP_SETTLE_MS = 300L
         private const val SHORT_POLL_MS = 350L
@@ -449,8 +583,13 @@ class CleanDroidCacheAccessibilityService : AccessibilityService() {
         private const val SCROLL_AFTER_MS = 900L
         private const val EMPTY_SETTLE_MS = 1_200L
         private const val RETRY_OPEN_STORAGE_MS = 1_500L
-        private const val VERIFY_AFTER_CLICK_MS = 1_100L
-        private const val PER_APP_TIMEOUT_MS = 7_500L
+        private const val MIN_VERIFY_SETTLE_MS = 600L
+        private const val RETRY_CLICK_AFTER_MS = 2_000L
+        private const val DISABLED_UI_REFRESH_GRACE_MS = 2_500L
+        private const val VERIFY_MAX_WAIT_MS = 10_000L
+        private const val PER_APP_TIMEOUT_MS = 18_000L
+        private const val VERIFIED_EMPTY_STAT_THRESHOLD_BYTES = 64L * 1024L
+        private const val SIGNIFICANT_CACHE_THRESHOLD_BYTES = 512L * 1024L
         private const val RETURN_CHECK_DELAY_MS = 450L
         private const val BACK_FALLBACK_STEP_MS = 250L
     }

@@ -222,4 +222,166 @@ class CacheClearAccessibilityMatcherTest {
             CacheClearAccessibilityMatcher.findClearCacheButton(disabledComposeButton)
         )
     }
+
+    @Test
+    fun `matches Material 3 Expressive sibling pill above Cache leeren and verifies displayed Cache bytes`() {
+        // Case A: Non-clickable Row with dedicated Columns for Speicherinhalt löschen & Cache leeren
+        val expressiveRowNodes = listOf(
+            UiNodeSnapshot(
+                id = 0,
+                text = "",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = true,
+                parentId = null,
+                subtreeTexts = listOf("Speicherinhalt löschen", "Cache leeren")
+            ),
+            UiNodeSnapshot(
+                id = 10,
+                text = "",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = true,
+                parentId = 0,
+                subtreeTexts = listOf("Speicherinhalt löschen")
+            ),
+            UiNodeSnapshot(id = 11, text = "", contentDescription = "", viewIdResourceName = "", isClickable = true, isEnabled = true, parentId = 10),
+            UiNodeSnapshot(id = 12, text = "Speicherinhalt löschen", contentDescription = "", viewIdResourceName = "", isClickable = false, isEnabled = true, parentId = 10),
+            UiNodeSnapshot(
+                id = 20,
+                text = "",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = true,
+                parentId = 0,
+                subtreeTexts = listOf("Cache leeren")
+            ),
+            UiNodeSnapshot(id = 21, text = "", contentDescription = "", viewIdResourceName = "", isClickable = true, isEnabled = true, parentId = 20),
+            UiNodeSnapshot(id = 22, text = "Cache leeren", contentDescription = "", viewIdResourceName = "", isClickable = false, isEnabled = true, parentId = 20)
+        )
+        assertEquals(
+            ClearCacheMatch.Clickable(21),
+            CacheClearAccessibilityMatcher.findClearCacheButton(expressiveRowNodes)
+        )
+
+        // Case B: Disabled right sibling pill -> DisabledAlreadyEmpty
+        val expressiveDisabledNodes = expressiveRowNodes.map { node ->
+            if (node.id == 21) node.copy(isEnabled = false) else node
+        }
+        assertEquals(
+            ClearCacheMatch.DisabledAlreadyEmpty,
+            CacheClearAccessibilityMatcher.findClearCacheButton(expressiveDisabledNodes)
+        )
+
+        // Case C: Flat ConstraintLayout with spatial bounds above labels (Strategy 3)
+        val flatLayoutNodes = listOf(
+            UiNodeSnapshot(
+                id = 0,
+                text = "",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = true,
+                parentId = null,
+                subtreeTexts = listOf("Speicherinhalt löschen", "Cache leeren")
+            ),
+            UiNodeSnapshot(
+                id = 11,
+                text = "",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = 0,
+                boundsLeft = 200,
+                boundsTop = 500,
+                boundsRight = 450,
+                boundsBottom = 620
+            ),
+            UiNodeSnapshot(
+                id = 12,
+                text = "Speicherinhalt löschen",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = true,
+                parentId = 0,
+                boundsLeft = 150,
+                boundsTop = 640,
+                boundsRight = 500,
+                boundsBottom = 700
+            ),
+            UiNodeSnapshot(
+                id = 21,
+                text = "",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = true,
+                isEnabled = true,
+                parentId = 0,
+                boundsLeft = 850,
+                boundsTop = 500,
+                boundsRight = 1100,
+                boundsBottom = 620
+            ),
+            UiNodeSnapshot(
+                id = 22,
+                text = "Cache leeren",
+                contentDescription = "",
+                viewIdResourceName = "",
+                isClickable = false,
+                isEnabled = true,
+                parentId = 0,
+                boundsLeft = 820,
+                boundsTop = 640,
+                boundsRight = 1130,
+                boundsBottom = 700
+            )
+        )
+        assertEquals(
+            ClearCacheMatch.Clickable(21),
+            CacheClearAccessibilityMatcher.findClearCacheButton(flatLayoutNodes)
+        )
+        val flatDisabledPillNodes = flatLayoutNodes.map { node ->
+            if (node.id == 21) node.copy(isClickable = false, isEnabled = false) else node
+        }
+        assertEquals(
+            ClearCacheMatch.DisabledAlreadyEmpty,
+            CacheClearAccessibilityMatcher.findClearCacheButton(flatDisabledPillNodes)
+        )
+
+        // Case D: readDisplayedCacheZero & parseDisplayedZeroBytes matching screenshot values
+        assertEquals(false, CacheClearAccessibilityMatcher.parseDisplayedZeroBytes("233 MB"))
+        assertEquals(false, CacheClearAccessibilityMatcher.parseDisplayedZeroBytes("0,15 MB"))
+        assertEquals(true, CacheClearAccessibilityMatcher.parseDisplayedZeroBytes("0 B"))
+        assertEquals(true, CacheClearAccessibilityMatcher.parseDisplayedZeroBytes("0 KB"))
+        assertEquals(true, CacheClearAccessibilityMatcher.parseDisplayedZeroBytes("0,00 B"))
+        assertNull(CacheClearAccessibilityMatcher.parseDisplayedZeroBytes("Wird berechnet…"))
+
+        val mergedCache233 = listOf(
+            UiNodeSnapshot(1, "App-Größe\n491 MB", "", "", false, true, null),
+            UiNodeSnapshot(2, "Nutzerdaten\n527 MB", "", "", false, true, null),
+            UiNodeSnapshot(3, "Cache\n233 MB", "", "", false, true, null),
+            UiNodeSnapshot(4, "Insgesamt\n1,25 GB", "", "", false, true, null)
+        )
+        assertEquals(false, CacheClearAccessibilityMatcher.readDisplayedCacheZero(mergedCache233))
+
+        val siblingCacheZero = listOf(
+            UiNodeSnapshot(10, "", "", "", false, true, null, subtreeTexts = listOf("App-Größe", "491 MB")),
+            UiNodeSnapshot(11, "App-Größe", "", "", false, true, 10),
+            UiNodeSnapshot(12, "491 MB", "", "", false, true, 10),
+            UiNodeSnapshot(20, "", "", "", false, true, null, subtreeTexts = listOf("Cache", "0 B")),
+            UiNodeSnapshot(21, "Cache", "", "", false, true, 20),
+            UiNodeSnapshot(22, "0 B", "", "", false, true, 20)
+        )
+        assertEquals(true, CacheClearAccessibilityMatcher.readDisplayedCacheZero(siblingCacheZero))
+
+        val mergedCacheComputing = listOf(
+            UiNodeSnapshot(1, "Cache\nWird berechnet…", "", "", false, true, null)
+        )
+        assertNull(CacheClearAccessibilityMatcher.readDisplayedCacheZero(mergedCacheComputing))
+    }
 }
